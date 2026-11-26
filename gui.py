@@ -268,9 +268,10 @@ class App(ctk.CTk):
 
         # ----- Geolocation tab state -----
         self.client = None
-        self.geocoder = None
+        self.geocoder = None       # made at Preview, after the customer check
         self.country = None
         self.customers = []
+        self.omitted = []          # Plans the check left out (report only)
         self.field_vars = {}       # field name -> BooleanVar (selected?)
         self.field_role_vars = {}  # field name -> StringVar (role label)
         self.field_role_menus = {}  # field name -> CTkOptionMenu
@@ -667,8 +668,9 @@ class App(ctk.CTk):
 
     def _load_saved_settings(self):
         # The instance name is never remembered - like the keys, it is typed
-        # each session. Remove any an older version saved, first.
-        legacy_instance = settings.scrub_instance_names()
+        # each session. Remove any an older version saved, first (this also
+        # purges the keyring entry that was stored under it; never raises).
+        settings.scrub_instance_names()
         cfg = settings.load_config()
         if cfg.get("country"):
             self.country_entry.insert(0, cfg["country"])
@@ -687,7 +689,7 @@ class App(ctk.CTk):
                 var.set(name in saved_entities)
         self._load_route_settings(cfg)
         # API keys are never remembered; purge any an older version stored.
-        settings.purge_saved_credentials(legacy_instance)
+        settings.purge_saved_credentials()
 
     def _persist_settings(self):
         if not self.remember_var.get():
@@ -781,10 +783,8 @@ class App(ctk.CTk):
                     self.queue.put(("error", message))
                     return
                 self.queue.put(("log", "Skynamo credentials OK."))
-                geocoder = NominatimGeocoder()
-                self.queue.put(("status", "Validating OpenStreetMap geocoder..."))
-                geocoder.validate(country=self.country)
-                self.queue.put(("log", "OpenStreetMap geocoder OK."))
+                # OpenStreetMap is not contacted here: only Preview needs it,
+                # and only once the customer check has run.
                 self.queue.put(("status", "Fetching customers..."))
                 customers = client.fetch_all_customers(
                     on_page=lambda n, total: self.queue.put((
@@ -793,7 +793,6 @@ class App(ctk.CTk):
 
                 def finish():
                     self.client = client
-                    self.geocoder = geocoder
                     self.customers = customers
                     self.log_line(f"Loaded {len(customers)} customers.")
                     self._populate_fields()
@@ -801,8 +800,6 @@ class App(ctk.CTk):
                                     f"Map fields, then Preview.")
                     self._persist_settings()
                 self.queue.put(("done", finish))
-            except GeocodeError as exc:
-                self.queue.put(("error", str(exc)))
             except Exception as exc:
                 self.queue.put(("error", str(exc)))
 
@@ -879,31 +876,60 @@ class App(ctk.CTk):
             return
         replace = self.replace_var.get()
         country = self.country
+        customers = self.customers
         self.plans = []
+        self.omitted = []
         self.report_rows = []
         self.save_btn.configure(state="disabled")
         self._clear_tree()
         labels = [f"{name} ({ROLE_LABEL_BY_KEY[role]})"
                   for name, role in field_roles]
-        self.log_line("Geocoding with fields: " + ", ".join(labels))
+        self.log_line("Address fields: " + ", ".join(labels))
         self._persist_settings()
 
         def work():
             try:
-                plans = engine.geocode_customers(
-                    self.geocoder, self.customers, field_roles,
-                    replace_existing=replace, country=country,
+                # 1. Check every customer first - no network. Nothing reaches
+                #    the geocoder until this has finished.
+                checked = engine.verify_customers(
+                    customers, field_roles, replace_existing=replace,
                     on_progress=lambda ev: self.queue.put(("progress", ev)),
                     should_cancel=self.cancel_event.is_set)
+                if checked.cancelled:
+                    self.queue.put(("error", "Cancelled during the customer "
+                                             "check - nothing was geocoded."))
+                    return
+                self.queue.put(("log", checked.summary()))
+                plans = []
+                if checked.to_geocode:
+                    # 2. Only now contact OpenStreetMap.
+                    if self.geocoder is None:
+                        self.geocoder = NominatimGeocoder()
+                    self.queue.put(("status", "Checking OpenStreetMap..."))
+                    self.geocoder.validate(country=country)
+                    self.queue.put(("log", f"Geocoding "
+                                           f"{len(checked.to_geocode):,} "
+                                           f"customers via OpenStreetMap..."))
+                    plans = engine.geocode_customers(
+                        self.geocoder, checked, country=country,
+                        on_progress=lambda ev: self.queue.put(("progress", ev)),
+                        should_cancel=self.cancel_event.is_set)
 
                 def finish():
                     self.plans = plans
-                    self._populate_tree(plans)
-                    counts = engine.summarize(plans)
+                    self.omitted = checked.omitted
+                    self._populate_tree(plans)      # left-out rows: CSV only
+                    counts = engine.summarize(checked.omitted + plans)
                     self.set_status(self._summary_text(
                         counts, preview=True))
-                    self.log_line("Preview complete. Review rows, then "
-                                  "'Write Selected to Skynamo'.")
+                    if plans:
+                        self.log_line("Preview complete. Review rows, then "
+                                      "'Write Selected to Skynamo'.")
+                    else:
+                        self.log_line("Nothing to geocode - every customer "
+                                      "was left out by the check. Save the "
+                                      "report to see why.")
+                    self.save_btn.configure(state="normal")
                 self.queue.put(("done", finish))
             except GeocodeError as exc:
                 self.queue.put(("error", str(exc)))
@@ -929,9 +955,10 @@ class App(ctk.CTk):
                     should_cancel=self.cancel_event.is_set)
 
                 def finish():
-                    self.report_rows = report_rows
+                    self.report_rows = ([p.to_report_row() for p in self.omitted]
+                                        + report_rows)
                     self._refresh_tree_statuses()
-                    counts = engine.summarize(self.plans)
+                    counts = engine.summarize(self.omitted + self.plans)
                     self.set_status(self._summary_text(counts, preview=False))
                     self.log_line("Write complete. Save the report if needed.")
                     self.save_btn.configure(state="normal")
@@ -949,7 +976,8 @@ class App(ctk.CTk):
     # -- Step 4: save report ---------------------------------------------
 
     def on_save_report(self):
-        rows = self.report_rows or [p.to_report_row() for p in self.plans]
+        rows = self.report_rows or [p.to_report_row()
+                                    for p in self.omitted + self.plans]
         if not rows:
             self.set_status("Nothing to save yet.")
             return
@@ -1434,9 +1462,14 @@ class App(ctk.CTk):
             self.route_set_status("Enter the instance name and API key first.")
             return
         # Named by fingerprint: the instance name is never written to disk.
-        instance_key = settings.saved_instance_key(instance)
-        cache = os.path.join(settings.app_data_dir("route_history"),
-                             f"{instance_key}.json")
+        instance_key = settings.instance_key(instance)
+        try:
+            cache = os.path.join(settings.app_data_dir("route_history"),
+                                 f"{instance_key}.json")
+        except OSError as exc:
+            # Only the cache: plan without it rather than refuse to connect.
+            cache = None
+            self.route_log_line(f"No visit-history cache this session: {exc}")
         self.route_log_line(f"Connecting to '{instance}'...")
         self.route_progress.set(0)
 
@@ -1714,7 +1747,7 @@ class App(ctk.CTk):
             "holidays": self.route_holidays_entry.get().strip(),
             "count_any_rep": self.route_anyrep_var.get(),
         }
-        if self.route_instance and self.route_rep_rows:
+        if self.route_instance_key and self.route_rep_rows:
             per = (cfg.get("route_reps") or {})
             mine = {}
             for uid, row in self.route_rep_rows.items():
@@ -1726,8 +1759,9 @@ class App(ctk.CTk):
                     "lat": point[0] if point and info.get("address") == text else None,
                     "lng": point[1] if point and info.get("address") == text else None,
                 }
-            # Keyed by fingerprint, never by name (see settings.instance_key).
-            per[settings.instance_key(self.route_instance, cfg)] = mine
+            # Keyed by fingerprint, never by name - the same key Connect read
+            # them under, not one recomputed now (see settings.instance_key).
+            per[self.route_instance_key] = mine
             cfg["route_reps"] = per
         settings.save_config(cfg)
 

@@ -19,8 +19,10 @@ import secrets
 
 try:
     import keyring
+    from keyring.errors import NoKeyringError, PasswordDeleteError
 except ImportError:
     keyring = None
+    NoKeyringError = PasswordDeleteError = ()   # catches nothing
 
 APP_NAME = "SkynamoGeo"
 KEYRING_SERVICE = "SkynamoGeo"
@@ -66,90 +68,128 @@ def save_config(config):
 
 # --- Instance names --------------------------------------------------------
 # Never stored. A fingerprint keys what must stay separate per instance.
+#
+# Nothing here may raise on a write: these run at GUI startup and on Connect,
+# where an unhandled OSError (a read-only, locked or OneDrive-held file, a full
+# disk) would kill the app or make a button silently do nothing. A failed write
+# is retried next time; a failed salt write costs only a cache miss.
 
 INSTANCE_KEY_PREFIX = "i-"
 _INSTANCE_KEY_RE = re.compile(r"^i-[0-9a-f]{16}$")
+SALT_FILE = "install_salt"
+# Startups on which purging a legacy keyring entry may fail before the
+# instance name it needs is dropped anyway - it must not stay on disk forever.
+LEGACY_PURGE_ATTEMPTS = 3
+_session_salts = {}         # data folder -> salt, when it could not be saved
 
 
-def _install_salt(config):
-    """This install's random salt, created (in `config`) on first use.
+def install_salt():
+    """This install's random salt, from its own file, created on first use.
 
     Salted so the same instance does not fingerprint identically on every PC.
     An instance name is guessable, so this is a fingerprint and not secrecy:
     it keeps the name from being read or listed off the disk, which is the aim.
+
+    Its own file, not a config.json key: minting a salt then never rewrites
+    config.json - which, when unreadable, load_config() reports as {} and a
+    save would replace with nothing but the salt - and needs no "remember
+    settings" consent, being install state rather than a preference. A salt
+    an earlier build kept in config.json is adopted, so its keys still match.
     """
-    salt = config.get("install_salt")
-    if not isinstance(salt, str) or not salt:
-        salt = secrets.token_hex(16)
-        config["install_salt"] = salt
+    folder = _config_dir()
+    path = os.path.join(folder, SALT_FILE)
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            salt = f.read().strip()
+        if salt:
+            return salt
+    except (OSError, ValueError):
+        pass
+    if folder in _session_salts:
+        return _session_salts[folder]
+    legacy = load_config().get("install_salt")
+    salt = legacy if isinstance(legacy, str) and legacy else secrets.token_hex(16)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(salt)
+    except OSError:
+        _session_salts[folder] = salt   # consistent for this session at least
     return salt
 
 
-def instance_key(instance, config):
+def instance_key(instance):
     """A stable, one-way key for an instance name ("i-" + 16 hex digits).
 
-    Case- and whitespace-insensitive, like the instance name itself. May add
-    `install_salt` to `config` - the caller saves it with whatever it keys.
+    Case- and whitespace-insensitive, like the instance name itself.
     """
     name = (instance or "").strip().lower()
     digest = hashlib.sha256(
-        f"{_install_salt(config)}:{name}".encode("utf-8")).hexdigest()
+        f"{install_salt()}:{name}".encode("utf-8")).hexdigest()
     return INSTANCE_KEY_PREFIX + digest[:16]
-
-
-def saved_instance_key(instance):
-    """instance_key() against the saved config, saving a newly made salt.
-
-    For keying something stored outside config.json (the history cache): the
-    salt must outlive the session or tomorrow's key would not find today's file.
-    """
-    config = load_config()
-    had_salt = bool(config.get("install_salt"))
-    key = instance_key(instance, config)
-    if not had_salt:
-        save_config(config)
-    return key
 
 
 def is_instance_key(text):
     return bool(_INSTANCE_KEY_RE.match(str(text)))
 
 
-def scrub_instance_names():
-    """Remove instance names an older version saved. Returns the legacy name.
+def _named_after_instance(entry):
+    """Whether a route_history/ entry is a cache file named in the clear.
 
-    - config.json: drops `instance_name`; re-keys `route_reps` from the plain
-      name to its fingerprint, so remembered start points survive.
+    The cache is written as <key>.json via <key>.json.tmp, and an interrupted
+    write leaves the .tmp behind - so both count.
+    """
+    for suffix in (".json.tmp", ".json"):
+        if entry.endswith(suffix):
+            return not is_instance_key(entry[:-len(suffix)])
+    return False
+
+
+def scrub_instance_names():
+    """Remove instance names an older version saved. Never raises.
+
+    - config.json: re-keys `route_reps` from the plain name to its fingerprint,
+      so remembered start points survive; drops `instance_name` once the
+      keyring entry an even older version stored under that name is purged
+      (it is the only way to find the entry). A purge that fails is retried
+      on the next startups, LEGACY_PURGE_ATTEMPTS in all, then the name goes
+      regardless.
     - route_history/: deletes cache files named after an instance (only a
       cache - the next connect rebuilds it under the fingerprint).
-    Safe every startup: a no-op once clean. The name is returned, not kept, so
-    the caller can still purge a keyring entry an even older version stored
-    under it.
+    Safe every startup: a no-op once clean, and a write that fails is simply
+    tried again next time.
     """
     config = load_config()
     changed = False
-    legacy = config.pop("instance_name", None)
-    if legacy is not None:
+    legacy = config.get("instance_name")
+    if "instance_name" in config:
+        attempts = int(config.get("legacy_purge_attempts") or 0) + 1
+        if (not legacy or purge_saved_credentials(legacy)
+                or attempts >= LEGACY_PURGE_ATTEMPTS):
+            config.pop("instance_name", None)
+            config.pop("legacy_purge_attempts", None)
+        else:
+            config["legacy_purge_attempts"] = attempts
         changed = True
     reps = config.get("route_reps")
     if isinstance(reps, dict):
         for name in [k for k in reps if not is_instance_key(k)]:
-            key = instance_key(name, config)
             remembered = reps.pop(name)
-            reps.setdefault(key, remembered)
+            reps.setdefault(instance_key(name), remembered)
             changed = True
     if changed:
-        save_config(config)
+        try:
+            save_config(config)
+        except OSError:
+            pass
     history = os.path.join(_config_dir(), "route_history")
     if os.path.isdir(history):          # never created just to look
         for entry in os.listdir(history):
-            stem, ext = os.path.splitext(entry)
-            if ext == ".json" and not is_instance_key(stem):
+            if _named_after_instance(entry):
                 try:
                     os.remove(os.path.join(history, entry))
                 except OSError:
                     pass
-    return legacy or None
 
 
 # --- Credential cleanup --------------------------------------------------
@@ -167,15 +207,21 @@ def skynamo_key_name(instance):
 def purge_saved_credentials(instance=None):
     """Delete any API keys a previous version stored in the OS keyring.
 
-    Safe to call every startup: missing entries and keyring errors are
-    ignored. Clears the Google key, the generic Skynamo key, and (if known)
-    the per-instance Skynamo key.
+    Clears the Google key, the generic Skynamo key, and (if known) the
+    per-instance Skynamo key. Never raises. Returns True when every entry is
+    known to be gone - deleted, never there, or no keyring to hold one - and
+    False when the keyring could not be asked (locked, unavailable), so a
+    caller can try again rather than forget what it needed to ask about.
     """
     if not keyring:
-        return
+        return True
     names = {GOOGLE_KEY_NAME, skynamo_key_name(None), skynamo_key_name(instance)}
+    clean = True
     for name in names:
         try:
             keyring.delete_password(KEYRING_SERVICE, name)
+        except (PasswordDeleteError, NoKeyringError):
+            pass            # not there, or no backend that could hold it
         except Exception:
-            pass
+            clean = False
+    return clean

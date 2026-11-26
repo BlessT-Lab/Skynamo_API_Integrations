@@ -61,8 +61,18 @@ customers = [
     cust(5, {"Street": "1 Main Rd"}, loc={"latitude": -33.9, "longitude": 18.4}),  # has coords
 ]
 
+def preview(geocoder, rows, roles, replace_existing=False, country=None,
+            should_cancel=None):
+    """Check, then geocode - the front-ends' order. Returns every Plan."""
+    checked = engine.verify_customers(rows, roles,
+                                      replace_existing=replace_existing)
+    kw = {"should_cancel": should_cancel} if should_cancel else {}
+    return checked.omitted + engine.geocode_customers(
+        geocoder, checked, country=country, **kw)
+
+
 geo = FakeGeocoder()
-plans = engine.geocode_customers(geo, customers, ROLES, replace_existing=False)
+plans = preview(geo, customers, ROLES, replace_existing=False)
 
 by_id = {p.customer_id: p for p in plans}
 assert by_id[1].status == STATUS_PENDING and not by_id[1].low_confidence
@@ -102,13 +112,14 @@ stop_after = {"n": 0}
 def cancel():
     stop_after["n"] += 1
     return stop_after["n"] > 2
-plans2 = engine.geocode_customers(geo2, customers, ROLES, should_cancel=cancel)
-assert len(plans2) <= 3, len(plans2)
+plans2 = engine.geocode_customers(
+    geo2, engine.verify_customers(customers, ROLES), should_cancel=cancel)
+assert len(plans2) <= 2 and len(geo2.calls) <= 2, len(plans2)
 
 # --- Result validation: a country mismatch flags an otherwise-precise match ---
 geo_wrong = FakeGeocoder(country_code="US")   # OSM_BUILDING but wrong country
 val_customers = [cust(10, {"Street": "1 Main Rd", "City": "Cape Town"})]
-val_plans = engine.geocode_customers(geo_wrong, val_customers, ROLES,
+val_plans = preview(geo_wrong, val_customers, ROLES,
                                      country="ZA")
 vp = val_plans[0]
 assert vp.status == STATUS_PENDING
@@ -117,15 +128,77 @@ assert "country mismatch" in vp.notes
 
 # A matching country on a precise result stays high confidence
 geo_ok = FakeGeocoder(country_code="ZA")
-ok_plans = engine.geocode_customers(geo_ok, val_customers, ROLES, country="ZA")
+ok_plans = preview(geo_ok, val_customers, ROLES, country="ZA")
 assert ok_plans[0].low_confidence is False
 
 # --- Postcode mismatch also flags (structured postcode vs matched postcode) ---
 geo_pc = FakeGeocoder(country_code="ZA", postcode="9999")
 pc_customers = [cust(11, {"Street": "1 Main Rd", "Zip": "8001"})]
 pc_roles = [("Street", ROLE_STREET), ("Zip", ROLE_POSTCODE)]
-pc_plans = engine.geocode_customers(geo_pc, pc_customers, pc_roles, country="ZA")
+pc_plans = preview(geo_pc, pc_customers, pc_roles, country="ZA")
 assert pc_plans[0].low_confidence is True
 assert "postcode mismatch" in pc_plans[0].notes
+
+# --- The customer check runs first, needs no network, and leaves out ---------
+#     customers without an address and (unless replacing) those located.
+from skynamo_geo.config import ROLE_COUNTRY, ROLE_STATE, VERIFY_PROGRESS_EVERY
+
+LOCATED = {"latitude": -33.9, "longitude": 18.4}
+check_roles = [("Street", ROLE_STREET), ("City", ROLE_CITY),
+               ("Province", ROLE_STATE), ("Country", ROLE_COUNTRY)]
+mixed = [
+    cust(20, {"Street": "1 Main Rd"}),                                 # geocode
+    cust(21, {}),                                                      # no fields
+    cust(22, {"Street": "  ", "City": "N/A"}),                         # junk only
+    cust(23, {"Province": "Western Cape", "Country": "South Africa"}), # too vague
+    cust(24, {"City": "Town"}, loc=LOCATED),                           # located
+    cust(25, {}, loc=LOCATED),                                         # located, no address
+    cust(26, {"City": "Town"}, loc={"latitude": 0, "longitude": "0"}), # zero = missing
+]
+checked = engine.verify_customers(mixed, check_roles)
+assert [c["id"] for c, _q in checked.to_geocode] == [20, 26]
+left = {p.customer_id: p for p in checked.omitted}
+assert left[21].status == left[22].status == STATUS_SKIPPED_NO_ADDRESS
+assert left[23].status == STATUS_SKIPPED_NO_ADDRESS
+assert "country or province" in left[23].notes, left[23].notes
+assert left[24].status == left[25].status == STATUS_SKIPPED_HAS_COORDS
+assert all(not p.include and not p.writable for p in checked.omitted)
+assert checked.total == len(mixed) and not checked.cancelled
+assert "2 to geocode" in checked.summary() and "3 without" in checked.summary()
+
+# geocoding touches the verified customers only - never a left-out one
+geo_check = FakeGeocoder()
+geo_plans = engine.geocode_customers(geo_check, checked)
+assert [p.customer_id for p in geo_plans] == [20, 26]
+assert len(geo_check.calls) == 2, geo_check.calls
+
+# Replace existing ticked: located customers with an address are geocoded
+# again; one with no address is still left out, for the address reason
+replacing = engine.verify_customers(mixed, check_roles, replace_existing=True)
+assert [c["id"] for c, _q in replacing.to_geocode] == [20, 24, 26]
+left = {p.customer_id: p for p in replacing.omitted}
+assert left[25].status == STATUS_SKIPPED_NO_ADDRESS
+
+# A check that did not finish cannot be geocoded from
+cancelled = engine.verify_customers(
+    [cust(i, {"Street": "1 Main Rd"}) for i in range(3 * VERIFY_PROGRESS_EVERY)],
+    ROLES, should_cancel=lambda: True)
+assert cancelled.cancelled
+geo_never = FakeGeocoder()
+try:
+    engine.geocode_customers(geo_never, cancelled)
+    raise AssertionError("geocoded from an unfinished check")
+except ValueError:
+    pass
+assert geo_never.calls == []
+
+# Progress is reported in steps, not per customer: 175,000 events would
+# flood the GUI's queue for no visible gain
+events = []
+many = [cust(i, {}) for i in range(2 * VERIFY_PROGRESS_EVERY + 5)]
+engine.verify_customers(many, ROLES, on_progress=events.append)
+assert [e["index"] for e in events] == [
+    VERIFY_PROGRESS_EVERY, 2 * VERIFY_PROGRESS_EVERY, len(many)], events
+assert all(e["phase"] == "verify" for e in events)
 
 print("All engine smoke tests passed")

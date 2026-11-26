@@ -22,6 +22,7 @@ real_default_store_path = gui.default_store_path
 real_load_config = gui.settings.load_config
 real_save_config = gui.settings.save_config
 real_config_dir = gui.settings._config_dir
+real_keyring = gui.settings.keyring
 # A config that round-trips like the real file, held in memory.
 disk = {"cfg": {}}
 def fake_load():
@@ -32,6 +33,7 @@ def fake_save(cfg):
 try:
     # The startup scrub looks in the data folder; keep it out of %APPDATA%.
     gui.settings._config_dir = lambda: os.path.join(tmp, "appdata")
+    gui.settings.keyring = None       # never touch the real Credential Manager
     gui.settings.save_config = fake_save
     # ---- Part 1: no store, no saved config ------------------------------
     missing = os.path.join(tmp, "does_not_exist", "reporting.db")
@@ -136,7 +138,7 @@ try:
     # ...and the startup scrub took it off the disk, keeping the start points
     # under a fingerprint that the same name finds again.
     assert "acme" not in json.dumps(disk["cfg"]), disk["cfg"]
-    key = gui.settings.instance_key("ACME ", disk["cfg"])
+    key = gui.settings.instance_key("ACME ")
     assert disk["cfg"]["route_reps"][key]["7"]["address"] == "1 Main Rd"
     assert gui.settings.is_instance_key(key)
     assert app.route_days_entry.get() == "4"
@@ -154,6 +156,8 @@ try:
                   app.route_instance_entry):
         entry.insert(0, "acme")
     app.route_instance = "acme"
+    # what Connect would have set; saving files the reps under this same key
+    app.route_instance_key = gui.settings.instance_key("acme")
     rep_entry = gui.ctk.CTkEntry(app)
     rep_entry.insert(0, "2 Side Rd")
     app.route_rep_rows = {7: {"name": "Rep", "var": gui.ctk.BooleanVar(value=True),
@@ -164,6 +168,98 @@ try:
     assert "acme" not in json.dumps(disk["cfg"]).lower(), disk["cfg"]
     # the start point is still remembered, under the same fingerprint
     assert disk["cfg"]["route_reps"][key]["7"]["address"] == "2 Side Rd"
+    # ...the key Connect read them under, never one recomputed at save time:
+    # a salt that changed in between would file them where nothing looks
+    app.route_instance_key = "i-00000000000000aa"
+    app._persist_route_settings()
+    assert disk["cfg"]["route_reps"]["i-00000000000000aa"]["7"]["address"] \
+        == "2 Side Rd"
+
+    # ---- Part 5: Preview checks every customer before any geocoding ------
+    import time as _time
+    from skynamo_geo.config import ROLE_STREET, STATUS_SKIPPED_NO_ADDRESS
+    from skynamo_geo.geocoder import GeocodeResult
+
+    order = []
+
+    class RecordingGeocoder:
+        def validate(self, country=None):
+            order.append("validate")
+
+        def geocode(self, query, country=None):
+            order.append(f"geocode:{query.text}")
+            return GeocodeResult(-33.9, 18.4, "OSM_BUILDING", query.text, False)
+
+    real_verify = gui.engine.verify_customers
+
+    def recording_verify(*args, **kwargs):
+        result = real_verify(*args, **kwargs)
+        order.append("check-done")
+        return result
+
+    def run_preview():
+        app.on_preview()
+        deadline = _time.monotonic() + 20
+        while app.worker.is_alive() or app.cancel_btn.cget("state") == "normal":
+            assert _time.monotonic() < deadline, "preview never finished"
+            app.update()
+            _time.sleep(0.02)
+        app.update()
+
+    def field_customer(cid, street, loc=None):
+        c = {"id": cid, "name": f"C{cid}", "code": f"K{cid}",
+             "custom_fields": [{"name": "Street", "value": street}]}
+        if loc:
+            c["location"] = loc
+        return c
+
+    gui.engine.verify_customers = recording_verify
+    try:
+        app.customers = [
+            field_customer(1, "1 Main Rd"),
+            field_customer(2, ""),                                    # no address
+            field_customer(3, "2 Side Rd", {"latitude": -33.9, "longitude": 18.4}),
+        ]
+        app.replace_var.set(False)
+        app._populate_fields()
+        app.field_vars["Street"].set(True)
+        app.field_role_vars["Street"].set(gui.ROLE_LABEL_BY_KEY[ROLE_STREET])
+        app.geocoder = RecordingGeocoder()
+        run_preview()
+        # the whole check finished before OpenStreetMap was contacted at all,
+        # and only the one customer that needs a pin was looked up
+        assert order == ["check-done", "validate", "geocode:1 Main Rd"], order
+        # the preview table holds what was geocoded; the left-out customers
+        # are in the report with their reasons, not in the table
+        assert [p.customer_id for p in app.plans] == [1]
+        assert len(app.tree.get_children()) == 1
+        assert {p.customer_id for p in app.omitted} == {2, 3}
+        assert app.save_btn.cget("state") == "normal"
+        assert "Preview" in app.status_label.cget("text"), \
+            app.status_label.cget("text")
+
+        # Nothing left to look up: OpenStreetMap is never contacted - the
+        # geocoder is not even created
+        order.clear()
+        app.customers = [field_customer(2, "")]
+        app.geocoder = None
+
+        class MustNotBuild:
+            def __init__(self):
+                raise AssertionError("geocoder created with nothing to geocode")
+
+        real_nominatim = gui.NominatimGeocoder
+        gui.NominatimGeocoder = MustNotBuild
+        try:
+            run_preview()
+        finally:
+            gui.NominatimGeocoder = real_nominatim
+        assert order == ["check-done"], order
+        assert app.geocoder is None and app.plans == []
+        assert [p.status for p in app.omitted] == [STATUS_SKIPPED_NO_ADDRESS]
+        assert "ERROR" not in app.log._text.get("1.0", "end")
+    finally:
+        gui.engine.verify_customers = real_verify
 
     app.destroy()
 finally:
@@ -171,6 +267,8 @@ finally:
     gui.settings.load_config = real_load_config
     gui.settings.save_config = real_save_config
     gui.settings._config_dir = real_config_dir
+    gui.settings.keyring = real_keyring
+    gui.settings._session_salts.clear()
     shutil.rmtree(tmp, ignore_errors=True)
 
 print("GUI smoke test passed")

@@ -467,16 +467,25 @@ def load_planning_data(client, cache_path=None, today=None,
 
     # First: every date read below is interpreted in this zone.
     step("configuration", "Reading the instance time zone...")
-    data.configuration, _error = client.get_configuration()
+    data.configuration, error = client.get_configuration(
+        should_cancel=should_cancel)
+    if should_cancel():
+        return data, "Cancelled"
     offset = ((data.configuration or {}).get("time_zone") or {}).get("utc_offset")
     data.tz = parse_utc_offset(offset)
     if data.tz is None:
+        # Say why: "could not ask" (try again later) and "asked, and the
+        # answer is unreadable" call for different things from the user.
+        reason = (f"the request failed: {error}" if error
+                  else f"{offset!r} is not an offset this tool can read")
         data.warnings.append(
-            f"Could not read the instance's time zone ({offset!r}) - dates and "
+            f"Could not read the instance's time zone ({reason}) - dates and "
             f"times use this PC's time zone instead.")
 
     step("users", "Reading users...")
-    data.users, error = client.fetch_users()
+    data.users, error = client.fetch_users(should_cancel=should_cancel)
+    if error == "Cancelled":
+        return data, "Cancelled"
     if error:
         return data, f"Could not read users: {error}"
     if should_cancel():

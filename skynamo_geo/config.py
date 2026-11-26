@@ -79,6 +79,9 @@ STATUS_SKIPPED_NO_ADDRESS = "skipped-no-address"
 STATUS_GEOCODE_FAILED = "geocode-failed"
 STATUS_UPDATE_FAILED = "update-failed"
 STATUS_PENDING = "pending-write"  # preview produced coords, not yet written
+# How often the (network-free) customer check reports progress and checks for
+# cancel. Per customer would flood the GUI queue on a 175,000-customer instance.
+VERIFY_PROGRESS_EVERY = 1000
 
 # Report CSV column order (shared by GUI and CLI)
 REPORT_FIELDNAMES = [

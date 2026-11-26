@@ -78,11 +78,19 @@ The central principle: **`skynamo_geo/` is UI-agnostic core; `gui.py` and `skyna
 are thin front-ends that call the same engine.** Keep business logic out of the front-ends so
 behaviour stays identical across GUI and CLI — this is the main invariant to preserve.
 
-- `skynamo_geo/engine.py` is the geolocation heart. **Two-phase preview-then-commit**:
-  `geocode_customers(...)` builds `Plan` objects and performs **no writes**; `write_locations(...)`
-  PATCHes only plans where `include` is true and the plan is `writable`. Both take an
-  `on_progress(event)` callback and a `should_cancel()` predicate — that's how the GUI streams
-  progress and cancels without the core knowing anything about threads or widgets.
+- `skynamo_geo/engine.py` is the geolocation heart. **Check, then preview, then commit**:
+  `verify_customers(...)` (**no network at all**) sorts customers into `to_geocode` and `omitted`
+  (already located unless replacing; no address; only a country/province — a pin at the middle of
+  the country is worth nothing and costs a request) → `geocode_customers(geocoder, verification)`
+  geocodes the verified customers only, builds `Plan` objects and performs **no writes**, and
+  refuses a cancelled verification → `write_locations(...)` PATCHes only plans where `include` is
+  true and the plan is `writable`. **The geocoder is never contacted before the check finishes**
+  — not at Connect, and not at all when nothing passes (`test_gui_smoke` Part 5 pins the order).
+  Left-out customers go to the report CSV and the log's counts, never the preview table (175,000
+  rows of skips would swamp it). Verification reports progress every `VERIFY_PROGRESS_EVERY`
+  customers, not per customer. All take an `on_progress(event)` callback and a
+  `should_cancel()` predicate — that's how the GUI streams progress and cancels without the core
+  knowing anything about threads or widgets.
 - `skynamo_geo/image_engine.py` — the **same two-phase shape** for product images, twice over:
   `scan_images(products, folder, ...)` builds `ImagePlan` objects (matches files to products, **no
   uploads**) → `upload_images(client, plans, replace_existing=..., ...)` uploads approved plans and
@@ -116,14 +124,22 @@ behaviour stays identical across GUI and CLI — this is the main invariant to p
 - `skynamo_geo/settings.py` — non-secret config in `%APPDATA%/SkynamoGeo/config.json`. API keys,
   Reporting API client credentials **and the instance name** are **never persisted** (re-entered
   each session). What must stay separate per instance (`route_reps`, the `route_history/` cache
-  file) is keyed by `instance_key(name, config)` — a salted SHA-256 fingerprint (`i-` + 16 hex),
-  salt in `install_salt`; `saved_instance_key` when the key names something outside config.json, so
-  the salt is saved. It is a fingerprint, not secrecy (a name is guessable): it keeps the name off
-  the disk, which is the requirement. `scrub_instance_names()` runs first on GUI startup: drops a
-  legacy `instance_name`, re-keys `route_reps` to the fingerprint, deletes instance-named cache
-  files, and returns the old name once so `purge_saved_credentials()` can clear a keyring entry
-  stored under it. Both `_persist_*` helpers read-modify-write so the tabs don't clobber each
-  other's keys; none of them may write the instance name (`test_gui_smoke` Part 4 checks all three).
+  file) is keyed by `instance_key(name)` — a salted SHA-256 fingerprint (`i-` + 16 hex). The salt
+  lives in **its own file** (`%APPDATA%/SkynamoGeo/install_salt`), never in config.json: minting it
+  must not rewrite config.json, which `load_config()` reports as `{}` when unreadable — a save
+  would wipe every other setting — and it is install state, not a "remember settings" preference.
+  A salt the v2.13.1 build kept in config.json is adopted so its keys still match. The GUI keys
+  with the `route_instance_key` it took at Connect, never one recomputed at save time. It is a
+  fingerprint, not secrecy (a name is guessable): it keeps the name off the disk, which is the
+  requirement. `scrub_instance_names()` runs first on GUI startup: re-keys `route_reps`, deletes
+  instance-named cache files (`.json` and leftover `.json.tmp`), and drops a legacy
+  `instance_name` only once `purge_saved_credentials(name)` reports the keyring entry stored under
+  it is gone — the name is the only way to find that entry. A failed purge is retried on later
+  startups, `LEGACY_PURGE_ATTEMPTS` in all, then the name goes anyway.
+  **Nothing on the startup or Connect path may raise on a write** — a read-only, locked or
+  OneDrive-held config.json would otherwise kill the app on every launch; a failed write is retried
+  next time. Both `_persist_*` helpers read-modify-write so the tabs don't clobber each other's
+  keys; none of them may write the instance name (`test_gui_smoke` Part 4 checks all three).
 - `skynamo_geo/reports.py` — shared `summarize(items)` and `write_report(rows, path, fieldnames)`,
   plus the `noop` / `never_cancel` callback defaults and `append_note`. Every engine imports these
   (under their old `_`-names); don't re-implement any of them in an engine.

@@ -36,14 +36,21 @@ image import and image management; Reporting and Dashboards are GUI-only.
    (street / city / state / postcode / country / other) — field names differ per
    instance, so the user chooses. Roles drive a structured, correctly-ordered
    query; junk values ("0", "N/A", blanks) are stripped.
-4. **Geocode** each address via OpenStreetMap/Nominatim (free, no key,
-   ~1 address/second). It uses the role components for a structured search
+4. **Check** every customer before anything is looked up — no network. A
+   customer with no usable address (no fields filled, or only a country or
+   province) is left out, and so is one that already has coordinates unless
+   *Replace existing* is ticked. The log shows the counts; the report CSV lists
+   each left-out customer with the reason.
+5. **Geocode** the customers that passed the check via OpenStreetMap/Nominatim
+   (free, no key, ~1 address/second). OpenStreetMap is first contacted here, not
+   at Connect. It uses the role components for a structured search
    (much more accurate than a free-form string) and keeps the most precise of
    several candidates.
-5. **Preview** the results (coordinates, precision, confidence) — *no writes yet*.
-6. **Write** the approved rows back to Skynamo via `PATCH /customers`.
-7. **Report** a console/table summary + a CSV, including customers with no
-   address and low-confidence matches flagged for manual review.
+6. **Preview** the results (coordinates, precision, confidence) — *no writes
+   yet*. The table shows only customers that were looked up.
+7. **Write** the approved rows back to Skynamo via `PATCH /customers`.
+8. **Report** a console/table summary + a CSV, including customers left out by
+   the check and low-confidence matches flagged for manual review.
 
 ---
 
@@ -469,13 +476,18 @@ Customers not due this week are not listed.
 
 ## 7. The engine (skynamo_geo/engine.py)
 
-Two phases, so any UI can do **preview-then-commit**:
+Three steps, so any UI can do **check-then-preview-then-commit**:
 
-- `geocode_customers(geocoder, customers, field_roles, replace_existing,
-  country, on_progress, should_cancel) -> list[Plan]`
-  Decides skip reasons (has-coords / no-address), builds each address from
-  `field_roles` (an ordered list of `(field_name, role)`), geocodes the rest,
-  validates the result, and builds `Plan` objects. **Performs no writes.**
+- `verify_customers(customers, field_roles, replace_existing, on_progress,
+  should_cancel) -> Verification` — **no network at all.** Builds each address
+  from `field_roles` (an ordered list of `(field_name, role)`) and sorts every
+  customer into `to_geocode` or `omitted` (Plans with a reason: already has
+  coordinates, no address, or only a country/province). `summary()` gives the
+  counts for the log.
+- `geocode_customers(geocoder, verification, country, on_progress,
+  should_cancel) -> list[Plan]` — geocodes the verified customers only,
+  validates each result, and builds `Plan` objects. **Performs no writes.**
+  Refuses a verification that was cancelled before it finished.
 - `write_locations(client, plans, on_progress, should_cancel) -> report_rows`
   PATCHes only plans where `include` is true and the plan is `writable`
   (has coordinates). Updates each plan's status in place.
@@ -551,7 +563,8 @@ side at all.
   Qt/web view consuming the existing `Plan` list.
 - **Batch PATCH**: the Skynamo endpoint already accepts an array; optimise inside
   `write_locations` only.
-- **Headless/scheduled runs**: call `engine.geocode_customers` +
+- **Headless/scheduled runs**: call `engine.verify_customers` +
+  `engine.geocode_customers` +
   `engine.write_locations` (or `image_engine.scan_images` +
   `image_engine.upload_images`) directly — the core has no UI dependency.
 - **Reporting/Dashboards in the CLI**: `report_engine` and `dashboard` are
@@ -707,6 +720,25 @@ the whole store is empty, the tab tells you to run an extract first.
 
 ## 14. Change log
 
+- **v2.14.0** (2026-11-26) — **Customer Geolocation checks every customer
+  before geocoding.** Preview now runs a check first, with no network: customers
+  with no usable address (including those with only a country or province) are
+  left out, and so are customers that already have coordinates unless *Replace
+  existing* is ticked. The log shows the counts, the preview table shows only
+  the customers that were looked up, and the report CSV lists every left-out
+  customer with its reason. OpenStreetMap is no longer contacted at Connect, only
+  once the check has finished and only if there is something to look up.
+  Also includes these fixes to v2.13.1: the app can no longer fail
+  to start, or Connect silently do nothing, when `config.json` is read-only or
+  locked (for example by OneDrive sync); a failed settings write is simply
+  retried next time. Connecting on Route Planning no longer rewrites
+  `config.json` (a damaged one could have been replaced, losing your other
+  settings). An old API key stored under the instance name is now removed even
+  if the Windows Credential Manager is briefly unavailable on the first start
+  after the upgrade. Cancel now works from the very first step of Connect, and
+  when the instance's time zone cannot be read the log says why (for example
+  "try again later"). Remembered rep start addresses are always saved under the
+  same key they were read from.
 - **v2.13.1** (2026-10-26) — **Route planning fixes, and the instance name is
   no longer saved.** The instance name is now typed each session like the API
   key; per-instance data is filed under a fingerprint, and a name saved by an

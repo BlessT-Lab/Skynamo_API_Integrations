@@ -209,14 +209,6 @@ def run_geolocation(client):
         print(f"  '{country}' is not a 2-letter code - ignoring country restriction.")
         country = ""
 
-    geocoder = NominatimGeocoder()
-    print("\nValidating geocoder...")
-    try:
-        geocoder.validate(country=country or None)
-        print("  Geocoder OK.")
-    except GeocodeError as exc:
-        sys.exit(f"ERROR: {exc}")
-
     # --- Fetch customers ---
     print("\nFetching customers...")
     try:
@@ -265,29 +257,48 @@ def run_geolocation(client):
         default=False,
     )
 
-    # --- Geocode (preview) then write ---
+    # --- Check every customer first (no network), then geocode, then write ---
     total = len(customers)
+    print("\nChecking customers...")
+    checked = engine.verify_customers(customers, field_roles,
+                                      replace_existing=replace_existing)
+    print(f"  {checked.summary()}")
+    omitted = checked.omitted
+    plans = []
+    if checked.to_geocode:
+        # Only now is OpenStreetMap contacted.
+        geocoder = NominatimGeocoder()
+        print("\nChecking OpenStreetMap...")
+        try:
+            geocoder.validate(country=country or None)
+            print("  Geocoder OK.")
+        except GeocodeError as exc:
+            sys.exit(f"ERROR: {exc}")
 
-    def on_geocode(ev):
-        print(f"[{ev['index']}/{ev['total']}] {ev['name']} [{ev['status']}]")
+        def on_geocode(ev):
+            print(f"[{ev['index']}/{ev['total']}] {ev['name']} [{ev['status']}]")
 
-    print(f"\nGeocoding {total} customers via OpenStreetMap...\n")
-    try:
-        plans = engine.geocode_customers(
-            geocoder, customers, field_roles,
-            replace_existing=replace_existing, country=country or None,
-            on_progress=on_geocode)
-    except GeocodeError as exc:
-        sys.exit(f"\nERROR: {exc}\nAborting - fix the provider issue and rerun.")
+        print(f"\nGeocoding {len(checked.to_geocode)} customers via "
+              f"OpenStreetMap...\n")
+        try:
+            plans = engine.geocode_customers(
+                geocoder, checked, country=country or None,
+                on_progress=on_geocode)
+        except GeocodeError as exc:
+            sys.exit(f"\nERROR: {exc}\nAborting - fix the provider issue "
+                     f"and rerun.")
+    else:
+        print("  Nothing to geocode.")
 
     def on_write(ev):
         print(f"  wrote [{ev['index']}/{ev['total']}] {ev['name']} -> {ev['status']}")
 
     print("\nWriting coordinates to Skynamo...\n")
-    report_rows = engine.write_locations(client, plans, on_progress=on_write)
+    report_rows = ([p.to_report_row() for p in omitted]
+                   + engine.write_locations(client, plans, on_progress=on_write))
 
     # --- Report ---
-    counts = engine.summarize(plans)
+    counts = engine.summarize(omitted + plans)
     print_counts("SUMMARY", counts, [
         ("Updated (precise)", STATUS_UPDATED),
         ("Updated (low confidence)", STATUS_UPDATED_LOW_CONF),
@@ -298,11 +309,12 @@ def run_geolocation(client):
     ])
     print(f"  {'Total customers'.ljust(26)}  {total}")
 
-    no_address = [p for p in plans if p.status == STATUS_SKIPPED_NO_ADDRESS]
+    no_address = [p for p in omitted if p.status == STATUS_SKIPPED_NO_ADDRESS]
     if no_address:
         print("\n  Customers with NO ADDRESS:")
         for plan in no_address:
-            print(f"    - {plan.name} (id={plan.customer_id}, code={plan.code})")
+            print(f"    - {plan.name} (id={plan.customer_id}, "
+                  f"code={plan.code}) {plan.notes}")
 
     low_conf = [p for p in plans if p.status == STATUS_UPDATED_LOW_CONF]
     if low_conf:

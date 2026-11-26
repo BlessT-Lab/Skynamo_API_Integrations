@@ -119,7 +119,7 @@ class FakeClient:
     def __init__(self):
         self.calls = []
 
-    def fetch_users(self):
+    def fetch_users(self, should_cancel=None):
         self.calls.append("users")
         return [{"id": u, "display_name": n} for u, n in
                 ((REP_A, "Anna"), (REP_B, "Ben"), (REP_C, "Cara"))], ""
@@ -135,7 +135,7 @@ class FakeClient:
             on_page(len(rows), len(rows))
         return rows
 
-    def get_configuration(self):
+    def get_configuration(self, should_cancel=None):
         self.calls.append("configuration")
         return {"time_zone": {"utc_offset": "+02:00"}}, ""
 
@@ -410,7 +410,7 @@ try:
     
     
     class ZonedClient(FakeClient):
-        def get_configuration(self):
+        def get_configuration(self, should_cancel=None):
             self.calls.append("configuration")
             return {"time_zone": {"utc_offset": "+10:00"}}, ""
     
@@ -461,7 +461,7 @@ try:
         # A different time zone is a different set of dates. Same history,
         # same total - only the zone differs, so nothing else can miss.
         class TwoHoursClient(ZonedClient):
-            def get_configuration(self):
+            def get_configuration(self, should_cancel=None):
                 return {"time_zone": {"utc_offset": "+02:00"}}, ""
         at_two, _e = load_planning_data(TwoHoursClient(), cache_path=cache2,
                                         today=TODAY)
@@ -481,6 +481,52 @@ try:
             assert st.min_gap_days == min_gap_days(2, 1, "week")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
+
+# Cancel reaches the very first read, and is honoured straight after it: a
+# 429 backoff on /configurations must not hold the Cancel button hostage.
+class CancelDuringConfig(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.cancelled = False
+
+    def get_configuration(self, should_cancel=None):
+        self.calls.append("configuration")
+        assert callable(should_cancel), "the cancel predicate is passed down"
+        self.cancelled = True              # the user clicks Cancel mid-wait
+        return {}, "Cancelled"
+
+    def fetch_users(self, should_cancel=None):
+        assert callable(should_cancel), "the cancel predicate is passed down"
+        return super().fetch_users()
+
+
+fake = CancelDuringConfig()
+_data, err = load_planning_data(fake, today=TODAY,
+                                should_cancel=lambda: fake.cancelled)
+assert err == "Cancelled", err
+assert fake.calls == ["configuration"], f"read on after a cancel: {fake.calls}"
+
+
+# A failed configuration read says why, not just "could not read (None)":
+# "try again later" and "unreadable offset" ask different things of the user.
+class ConfigRateLimited(FakeClient):
+    def get_configuration(self, should_cancel=None):
+        return {}, "HTTP 429: the server asked to wait 600 seconds before retrying"
+
+
+rate_limited, err = load_planning_data(ConfigRateLimited(), today=TODAY)
+assert err == "" and rate_limited.tz is None, err
+assert any("HTTP 429" in w and "time zone" in w for w in rate_limited.warnings), \
+    rate_limited.warnings
+
+
+class ConfigUnreadable(FakeClient):
+    def get_configuration(self, should_cancel=None):
+        return {"time_zone": {"utc_offset": "sometime"}}, ""
+
+
+unreadable, _err = load_planning_data(ConfigUnreadable(), today=TODAY)
+assert any("'sometime'" in w for w in unreadable.warnings), unreadable.warnings
 
 # The live probe's clean-up: only a 404 proves a deleted visit is gone. A
 # timeout or a 500 reads back no visit too, and must not be reported as gone.

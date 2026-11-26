@@ -216,9 +216,10 @@ class SkynamoClient:
             page_number += 1
         return items, ""
 
-    def fetch_users(self, on_page=None, sleep=time.sleep):
+    def fetch_users(self, on_page=None, should_cancel=None, sleep=time.sleep):
         """All users. Returns (users, error). /users takes no filters."""
-        return self._fetch_all("/users", on_page=on_page, sleep=sleep)
+        return self._fetch_all("/users", on_page=on_page,
+                               should_cancel=should_cancel, sleep=sleep)
 
     def fetch_visit_frequencies(self, on_page=None, should_cancel=None,
                                 sleep=time.sleep):
@@ -259,12 +260,13 @@ class SkynamoClient:
         page = body.get("page") if isinstance(body, dict) else None
         return _envelope_items(body), page or {}, ""
 
-    def get_configuration(self, sleep=time.sleep):
+    def get_configuration(self, sleep=time.sleep, should_cancel=None):
         """The instance configuration (time zone, distance unit, ...).
 
         Returns (config_dict, error). Accepts a bare object or an envelope.
         """
-        body, error, _status = self._get("/configurations", sleep=sleep)
+        body, error, _status = self._get("/configurations", sleep=sleep,
+                                         should_cancel=should_cancel)
         if error:
             return {}, error
         items = _envelope_items(body)
