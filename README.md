@@ -43,7 +43,11 @@ image import and image management; Reporting and Dashboards are GUI-only.
    each left-out customer with the reason.
 5. **Geocode** the customers that passed the check via OpenStreetMap/Nominatim
    (free, no key, ~1 address/second). OpenStreetMap is first contacted here, not
-   at Connect. It uses the role components for a structured search
+   at Connect. Every answer is saved on this PC as it arrives, so **cancelling
+   loses nothing**: Preview again and the customers already looked up are
+   answered instantly from the saved answers, and the lookups carry on where
+   they stopped. A lookup OpenStreetMap did not answer is not saved; it is
+   marked failed and retried on the next Preview. It uses the role components for a structured search
    (much more accurate than a free-form string) and keeps the most precise of
    several candidates.
 6. **Preview** the results (coordinates, precision, confidence) — *no writes
@@ -63,6 +67,7 @@ GeoLocation_Script/
     config.py               # constants: URLs, page size, accuracy map, statuses, image rules
     client.py               # SkynamoClient: connect, fetch customers/products, update_location, upload_file, get_file, attach_files
     geocoder.py             # Geocoder base + NominatimGeocoder, GeocodeResult/Error
+    geocode_cache.py        # lookup cache: a cancelled Preview is never lost
     customers.py            # address helpers (build_query/clean_value/collect/has_coordinates)
     products.py             # image helpers (filename parsing, code escaping, matching, format sniff)
     engine.py               # geocode_customers + write_locations + report (geolocation core)
@@ -521,6 +526,7 @@ during preview, before committing).
 ```
 py test_engine.py        # geolocation engine: plan statuses, no-write-in-preview, accuracy
 py test_geocoder.py      # OSM precision mapping + query building
+py test_geocode_cache.py # lookup cache: cancel then resume, expiry, failure-safe
 py test_products.py      # image filename parsing/escaping/matching/format sniff
 py test_client.py        # Public API: exact PATCH/POST bodies, error and network paths
 py test_image_engine.py  # image engine: match/upload, replace mode, list/remove attached images
@@ -720,6 +726,17 @@ the whole store is empty, the tab tells you to run an extract first.
 
 ## 14. Change log
 
+- **v2.15.0** (2026-11-26) — **A cancelled geocoding run is no longer lost.**
+  Every OpenStreetMap answer is saved on this PC
+  (`%APPDATA%\SkynamoGeo\geocode_cache.db`) the moment it arrives. Preview
+  again after cancelling, closing the app or a crash, and the customers already
+  looked up are answered instantly; only the rest are looked up, at the usual
+  one a second. The log says how many came from the saved answers. The saved
+  answers hold OpenStreetMap's match, not the customer's own address. If
+  OpenStreetMap does not answer a lookup it is no longer reported as "could not
+  be geocoded": the customer is marked failed with a note to Preview again, the
+  run carries on, and nothing wrong is saved. Saved answers expire (180 days,
+  or 30 for "not found") so changes on OpenStreetMap are picked up.
 - **v2.14.0** (2026-11-26) — **Customer Geolocation checks every customer
   before geocoding.** Preview now runs a check first, with no network: customers
   with no usable address (including those with only a country or province) are

@@ -44,6 +44,12 @@ def app_data_dir(*parts):
     return path
 
 
+def data_file(name):
+    """Path of a file in the app's data folder. Creates nothing - for a
+    caller that handles a missing or unwritable folder itself."""
+    return os.path.join(_config_dir(), name)
+
+
 def _config_path():
     return os.path.join(_config_dir(), "config.json")
 

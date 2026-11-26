@@ -52,7 +52,12 @@ from skynamo_geo.config import (
     STATUS_ATT_DELETE_FAILED, ATTACHED_IMAGE_REPORT_FIELDNAMES,
 )
 from skynamo_geo.customers import build_query, collect_custom_field_names
-from skynamo_geo.geocoder import NominatimGeocoder, GeocodeError
+from skynamo_geo import settings
+from skynamo_geo.config import GEOCODE_CACHE_FILE
+from skynamo_geo.geocode_cache import CachedGeocoder, GeocodeCache
+from skynamo_geo.geocoder import (
+    GeocodeError, GeocodeUnavailable, NominatimGeocoder,
+)
 from skynamo_geo.products import product_code as product_code_of
 
 WIDTH = 64
@@ -266,13 +271,18 @@ def run_geolocation(client):
     omitted = checked.omitted
     plans = []
     if checked.to_geocode:
-        # Only now is OpenStreetMap contacted.
-        geocoder = NominatimGeocoder()
+        # Only now is OpenStreetMap contacted - through the lookup cache,
+        # which saves every answer as it arrives.
+        cache = GeocodeCache(settings.data_file(GEOCODE_CACHE_FILE))
+        if cache.error:
+            print(f"  Lookup cache unavailable ({cache.error}) - this run "
+                  f"is not saved.")
+        geocoder = CachedGeocoder(NominatimGeocoder(), cache)
         print("\nChecking OpenStreetMap...")
         try:
             geocoder.validate(country=country or None)
             print("  Geocoder OK.")
-        except GeocodeError as exc:
+        except (GeocodeError, GeocodeUnavailable) as exc:
             sys.exit(f"ERROR: {exc}")
 
         def on_geocode(ev):
@@ -286,7 +296,13 @@ def run_geolocation(client):
                 on_progress=on_geocode)
         except GeocodeError as exc:
             sys.exit(f"\nERROR: {exc}\nAborting - fix the provider issue "
-                     f"and rerun.")
+                     f"and rerun. Answers so far are saved.")
+        except KeyboardInterrupt:
+            sys.exit(f"\nStopped. {geocoder.lookups:,} new answer(s) saved - "
+                     f"rerun to carry on from here. Nothing was written to "
+                     f"Skynamo.")
+        print(f"\n  {geocoder.hits:,} answered from the lookup cache on this "
+              f"PC, {geocoder.lookups:,} looked up.")
     else:
         print("  Nothing to geocode.")
 

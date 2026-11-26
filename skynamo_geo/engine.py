@@ -26,7 +26,7 @@ from .config import (
     STATUS_UPDATE_FAILED, VERIFY_PROGRESS_EVERY,
 )
 from .customers import build_query, has_coordinates
-from .geocoder import GeocodeError
+from .geocoder import GeocodeError, GeocodeUnavailable
 from .reports import summarize  # re-exported: callers use engine.summarize
 from .reports import (  # shared; see reports.py
     never_cancel as _never_cancel, noop as _noop,
@@ -201,8 +201,16 @@ def geocode_customers(geocoder, verification, country=None,
             break
         plan = Plan(customer)
         plan.address = query.text
-        result = geocoder.geocode(query, country=country)
-        if result is None:
+        try:
+            result = geocoder.geocode(query, country=country)
+            unanswered = ""
+        except GeocodeUnavailable as exc:   # this one only; carry on
+            result, unanswered = None, str(exc)
+        if unanswered:
+            plan.status = STATUS_GEOCODE_FAILED
+            plan.notes = (f"{unanswered} - not saved, so Preview again to "
+                          f"retry it")
+        elif result is None:
             plan.status = STATUS_GEOCODE_FAILED
             plan.notes = "Address could not be geocoded"
         else:

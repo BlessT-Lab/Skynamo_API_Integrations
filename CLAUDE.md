@@ -47,6 +47,7 @@ py skynamo_geolocation.py geo|images|manage                   # skip the menu
 py test_cli_images.py                                         # CLI image flows (scripted prompts, offline)
 py test_engine.py                                            # geolocation engine smoke tests (mocked, no network/keys)
 py test_geocoder.py                                          # OSM precision mapping + query building (offline)
+py test_geocode_cache.py                                     # lookup cache: cancel then resume, expiry, never breaks (offline)
 py test_products.py                                          # image filename parsing/escaping/matching (offline)
 py test_client.py                                             # Public API request bodies (fake session, offline)
 py test_image_engine.py                                      # image engine preview/commit (mocked client, offline)
@@ -105,9 +106,23 @@ behaviour stays identical across GUI and CLI — this is the main invariant to p
   `sequence_sort_key`, `sniff_image_format`, `build_code_index`, `collect_image_files`,
   `unique_destination`.
 - `skynamo_geo/geocoder.py` — `Geocoder` base class; `NominatimGeocoder` (OpenStreetMap: free, no
-  key, self-throttled to 1 req/s per usage policy) is the only implementation; front-ends construct
-  it directly (`NominatimGeocoder()`). Adding another provider = new `Geocoder` subclass, zero
-  engine changes.
+  key, self-throttled to 1 req/s per usage policy) is the only implementation. Adding another
+  provider = new `Geocoder` subclass, zero engine changes. `geocode()` returns a result, **None for
+  "not found"**, or raises **`GeocodeUnavailable` for "did not answer"** (network/server error after
+  retries) — these must stay distinct, because "not found" is cached and "did not answer" never is.
+  The engine fails just that customer (note says Preview again) and carries on; `GeocodeError`
+  (blocked) still stops the run.
+- `skynamo_geo/geocode_cache.py` — `GeocodeCache` (SQLite at `%APPDATA%/SkynamoGeo/geocode_cache.db`)
+  and `CachedGeocoder(inner, cache)`, which the Geolocation front-ends always use. Every answer is
+  **committed the moment it arrives**, so a cancelled, crashed or closed Preview loses nothing and
+  the next one answers those customers from disk (no request, no 1 s wait) and carries on. Keys
+  are a SHA-256 of provider + `GEOCODE_CACHE_VERSION` + country + normalised structured fields +
+  text, so **the customer's own address is never stored in the clear**; not keyed by instance.
+  Found answers expire after `GEOCODE_CACHE_FOUND_DAYS`, "not found" after
+  `GEOCODE_CACHE_NOT_FOUND_DAYS`; bump `GEOCODE_CACHE_VERSION` when what an answer means changes.
+  `validate()` always asks the provider. **The cache never breaks geocoding**: any open/read/write
+  failure turns it off for the run with `.error` set (the front-ends log it). Route planning's
+  start-address lookups deliberately bypass it — a rep's home stays in `route_reps` only.
 - `skynamo_geo/client.py` — `SkynamoClient`. `fetch_all_customers`/`fetch_all_products`
   (`active_only=True` skips inactive). Writes go to the **collection** endpoint with an **array**
   body: `update_location` → `PATCH /customers`, `attach_files` → `PATCH /products` (by **`id`**,

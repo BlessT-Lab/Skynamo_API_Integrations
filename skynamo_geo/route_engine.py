@@ -42,6 +42,7 @@ from .config import (
     STATUS_RT_OVER_CAPACITY, STATUS_RT_PLANNED,
 )
 from .customers import build_query, has_coordinates
+from .geocoder import GeocodeUnavailable
 from .route_map import stop_link, waze_link
 from .routing import (
     assign_to_dates, cheapest_insertion, day_minutes, haversine_km, matrices,
@@ -289,7 +290,10 @@ def resolve_place(text, geocoder=None):
         return (lat, lng), "coordinates as typed", ""
     if geocoder is None:
         return None, "", "address not looked up yet"
-    result = geocoder.geocode(text)
+    try:
+        result = geocoder.geocode(text)
+    except GeocodeUnavailable:
+        return None, "", "OpenStreetMap did not answer - plan again to retry"
     if result is None:
         return None, "", "address not found - try 'lat,lng'"
     note = "found"

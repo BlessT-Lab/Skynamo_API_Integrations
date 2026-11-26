@@ -34,6 +34,7 @@ class GeocodeResult:
         self.partial_match = partial_match
         self.country_code = country_code  # ISO alpha-2, upper-case, or ""
         self.postcode = postcode
+        self.from_cache = False  # set by CachedGeocoder on a cache hit
 
     @property
     def accuracy(self):
@@ -47,6 +48,14 @@ class GeocodeResult:
 
 class GeocodeError(Exception):
     """Raised for fatal provider errors (e.g. persistent rate-limit blocks)."""
+
+
+class GeocodeUnavailable(Exception):
+    """The provider did not answer this one lookup (network or server error
+    after retries). Not "not found" - None means that - and so never cached:
+    caching a network blip as "no such address" would stick for weeks. The
+    engine fails just this customer and carries on.
+    """
 
 
 def _query_parts(query):
@@ -140,9 +149,10 @@ class NominatimGeocoder(Geocoder):
         """Geocode one address via Nominatim. Returns a GeocodeResult or None.
 
         Tries a structured search first (when the query has components), then
-        the free-form text. None means not found or a transient failure after
-        retries. A GeocodeError is raised when Nominatim blocks us (persistent
-        403/429) so the caller stops instead of hammering the service.
+        the free-form text. None means not found. GeocodeUnavailable means
+        Nominatim did not answer (network/server error after retries). A
+        GeocodeError is raised when Nominatim blocks us (persistent 403/429) so
+        the caller stops instead of hammering the service.
         """
         text, structured = _query_parts(query)
         if structured:
@@ -166,11 +176,12 @@ class NominatimGeocoder(Geocoder):
             try:
                 resp = self.session.get(NOMINATIM_URL, params=params,
                                         timeout=REQUEST_TIMEOUT)
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 if attempt < self.retries:
                     time.sleep(2)
                     continue
-                return None
+                raise GeocodeUnavailable(f"OpenStreetMap could not be reached: "
+                                         f"{type(exc).__name__}")
             if resp.status_code in (403, 429):
                 if attempt < self.retries:
                     time.sleep(5)
@@ -186,12 +197,14 @@ class NominatimGeocoder(Geocoder):
                 if attempt < self.retries:
                     time.sleep(2)
                     continue
-                return None
+                raise GeocodeUnavailable(f"OpenStreetMap answered HTTP "
+                                         f"{resp.status_code} or an unreadable "
+                                         f"response")
 
             if not results:
                 return None
             return self._to_result(_pick_best(results))
-        return None
+        raise GeocodeUnavailable("OpenStreetMap did not answer")
 
     def _to_result(self, top):
         address = top.get("address") or {}

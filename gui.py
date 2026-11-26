@@ -37,6 +37,7 @@ from skynamo_geo.reporting_config import (
     STATUS_RPT_PENDING, STATUS_RPT_SKIPPED,
 )
 from skynamo_geo.config import (
+    GEOCODE_CACHE_FILE,
     ROUTE_DEFAULT_DAY_START, ROUTE_DEFAULT_DAYS, ROUTE_DEFAULT_MAX_HOURS,
     ROUTE_DEFAULT_MAX_STOPS, ROUTE_DEFAULT_ROAD_FACTOR,
     ROUTE_DEFAULT_SERVICE_MINUTES, ROUTE_DEFAULT_SPEED_KMH,
@@ -53,6 +54,7 @@ from skynamo_geo.config import (
 from skynamo_geo.customers import build_query, collect_custom_field_names
 from skynamo_geo.products import product_code as product_code_of
 from skynamo_geo.geocoder import NominatimGeocoder, GeocodeError
+from skynamo_geo.geocode_cache import CachedGeocoder, GeocodeCache
 from skynamo_geo.route_engine import (
     RepInput, RouteOptions, build_route_plan, load_planning_data,
     resolve_place, write_report as write_route_report,
@@ -901,10 +903,20 @@ class App(ctk.CTk):
                     return
                 self.queue.put(("log", checked.summary()))
                 plans = []
+                cache_note = ""
                 if checked.to_geocode:
-                    # 2. Only now contact OpenStreetMap.
+                    # 2. Only now contact OpenStreetMap - through the lookup
+                    #    cache, which saves every answer as it arrives.
                     if self.geocoder is None:
-                        self.geocoder = NominatimGeocoder()
+                        cache = GeocodeCache(
+                            settings.data_file(GEOCODE_CACHE_FILE))
+                        if cache.error:
+                            self.queue.put(("log", f"Lookup cache unavailable "
+                                                   f"({cache.error}) - this "
+                                                   f"run is not saved."))
+                        self.geocoder = CachedGeocoder(NominatimGeocoder(),
+                                                       cache)
+                    self.geocoder.reset_counts()
                     self.queue.put(("status", "Checking OpenStreetMap..."))
                     self.geocoder.validate(country=country)
                     self.queue.put(("log", f"Geocoding "
@@ -914,10 +926,21 @@ class App(ctk.CTk):
                         self.geocoder, checked, country=country,
                         on_progress=lambda ev: self.queue.put(("progress", ev)),
                         should_cancel=self.cancel_event.is_set)
+                    g = self.geocoder
+                    cache_note = (f"{g.hits:,} answered from the lookup cache "
+                                  f"on this PC, {g.lookups:,} looked up.")
+                    if len(plans) < len(checked.to_geocode):
+                        cache_note += (
+                            f" Stopped after {len(plans):,} of "
+                            f"{len(checked.to_geocode):,} - every answer so "
+                            f"far is saved, so Preview again to carry on "
+                            f"from here.")
 
                 def finish():
                     self.plans = plans
                     self.omitted = checked.omitted
+                    if cache_note:
+                        self.log_line(cache_note)
                     self._populate_tree(plans)      # left-out rows: CSV only
                     counts = engine.summarize(checked.omitted + plans)
                     self.set_status(self._summary_text(

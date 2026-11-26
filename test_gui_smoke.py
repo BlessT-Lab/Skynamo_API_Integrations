@@ -224,11 +224,26 @@ try:
         app._populate_fields()
         app.field_vars["Street"].set(True)
         app.field_role_vars["Street"].set(gui.ROLE_LABEL_BY_KEY[ROLE_STREET])
-        app.geocoder = RecordingGeocoder()
+        from skynamo_geo.geocode_cache import CachedGeocoder, GeocodeCache
+        smoke_cache = GeocodeCache(os.path.join(tmp, "geocode_cache.db"))
+        app.geocoder = CachedGeocoder(RecordingGeocoder(), smoke_cache)
         run_preview()
         # the whole check finished before OpenStreetMap was contacted at all,
         # and only the one customer that needs a pin was looked up
         assert order == ["check-done", "validate", "geocode:1 Main Rd"], order
+        log_text = app.log._text.get("1.0", "end")
+        assert "0 answered from the lookup cache" in log_text, log_text
+
+        # Preview again (as after a cancel): the answer comes from the cache on
+        # this PC - only the live "can we reach it?" check goes out
+        order.clear()
+        run_preview()
+        assert order == ["check-done", "validate"], order
+        assert [p.customer_id for p in app.plans] == [1]
+        assert app.plans[0].result.from_cache is True
+        assert "1 answered from the lookup cache" in \
+            app.log._text.get("1.0", "end")
+        order[:] = ["check-done", "validate", "geocode:1 Main Rd"]
         # the preview table holds what was geocoded; the left-out customers
         # are in the report with their reasons, not in the table
         assert [p.customer_id for p in app.plans] == [1]
@@ -258,6 +273,7 @@ try:
         assert app.geocoder is None and app.plans == []
         assert [p.status for p in app.omitted] == [STATUS_SKIPPED_NO_ADDRESS]
         assert "ERROR" not in app.log._text.get("1.0", "end")
+        smoke_cache.close()             # so the temp folder can be removed
     finally:
         gui.engine.verify_customers = real_verify
 

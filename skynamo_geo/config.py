@@ -23,6 +23,19 @@ NOMINATIM_MIN_INTERVAL = 1.0
 # instead of blindly trusting the first result.
 NOMINATIM_RESULT_LIMIT = 5
 
+# Lookup cache (geocode_cache.py). Every answer is kept on this PC the moment
+# it arrives, so a cancelled or crashed Preview loses nothing and a re-run
+# answers those customers instantly. Nominatim's policy also requires it:
+# "Results must be cached on your side."
+GEOCODE_CACHE_FILE = "geocode_cache.db"      # in %APPDATA%/SkynamoGeo
+# Bump when what a cached answer means changes (precision buckets, the query
+# shape, candidate picking) - old entries then simply stop matching.
+GEOCODE_CACHE_VERSION = 1
+# A found address barely moves; "not found" is more likely to change (the
+# address gets fixed in Skynamo - a new query - or OpenStreetMap gains it).
+GEOCODE_CACHE_FOUND_DAYS = 180
+GEOCODE_CACHE_NOT_FOUND_DAYS = 30
+
 # --- Address field roles -------------------------------------------------
 # Each mapped Skynamo field is tagged with the address component it holds.
 # Roles drive (a) structured Nominatim queries and (b) a clean, correctly
