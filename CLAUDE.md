@@ -50,7 +50,8 @@ py test_geocoder.py                                          # OSM precision map
 py test_geocode_cache.py                                     # lookup cache: cancel then resume, expiry, never breaks (offline)
 py test_products.py                                          # image filename parsing/escaping/matching (offline)
 py test_client.py                                             # Public API request bodies (fake session, offline)
-py test_image_engine.py                                      # image engine preview/commit (mocked client, offline)
+py test_image_engine.py                                      # image engine preview/commit, parallel uploads (offline)
+py test_image_shrink.py                                      # shrinking photos over 1.5 MB before upload (offline)
 py test_reporting_client.py                                  # OAuth/token/throttle/filter building (fake session)
 py test_report_store.py                                      # SQLite schema/upsert/bookmarks (in-memory)
 py test_report_engine.py                                     # extract plan/run (fake client, offline)
@@ -102,6 +103,22 @@ behaviour stays identical across GUI and CLI — this is the main invariant to p
   `upload_images(move_processed=True)` finishes by calling `file_processed_images(plans)`, which
   moves each image into a `Successful/` or `Failed/` subfolder per `IMAGE_FOLDER_BY_STATUS`;
   `filing_summary(plans)` / `filing_failures(plans)` are what the front-ends report from.
+  **Uploads run `IMAGE_UPLOAD_WORKERS` (4) products at a time** on a `ThreadPoolExecutor`; a
+  product's images still go up in sequence order on one worker, under one transaction, then one
+  PATCH. Workers touch only their own group's plans. `on_progress` is still only called on the
+  calling thread (workers post to an internal queue), but **`should_cancel` is also called from
+  the workers, so it must be thread-safe** (`threading.Event.is_set` is). On cancel no new image
+  starts, and a product that already uploaded some is still patched — otherwise those files
+  expire unattached. A cancel during a 429 wait (`client.CANCELLED`) leaves the image pending.
+  Test fakes must be thread-safe too (guids from `itertools.count`, not `+= 1`).
+- `skynamo_geo/image_shrink.py` — `shrink_image(data, limit)` re-encodes a photo over
+  `IMAGE_SHRINK_OVER_BYTES` (1.5 MB) before upload: same format (so the filename stays true),
+  longest side down to `IMAGE_SHRINK_MAX_EDGE`, stepping further down to `IMAGE_SHRINK_MIN_EDGE` if
+  still over, never enlarged, never swapped for something bigger. EXIF rotation is applied to the
+  pixels and the metadata (GPS included) is dropped. **It never fails an upload**: anything Pillow
+  can't handle sends the original with a note. Only the bytes sent change, never the file; the
+  `content_hash` is of the bytes sent. Pillow is imported lazily (it is a requirement now, and in
+  the exe). `image_engine.shrink_summary(plans)` is the one line the front-ends log.
 - `skynamo_geo/products.py` — image/product helpers. `escape_code_to_filename`, `parse_image_stem`,
   `sequence_sort_key`, `sniff_image_format`, `build_code_index`, `collect_image_files`,
   `unique_destination`.
@@ -304,6 +321,13 @@ never gets a stray database.
   does exist. Opposite fixes, so `_attach_failure_cause` spends **one** `GET /files/{guid}` per
   failed product to say which, and folds the answer into the cause. It only ever runs after a
   failure, so a healthy run costs nothing.
+- **Writes retry a 429, and `POST /files` deliberately does not retry a 503.** Parallel uploads
+  make rate limiting likely and the limits are undocumented, so `SkynamoClient._send` (shared by
+  `_get`, `upload_file`, `attach_files`) waits out `Retry-After` the same way reads always did.
+  `PATCH /products` retries 429 and 503 — it sets the whole list, so a repeat is harmless. An
+  upload retries only 429: after a 503 we cannot know whether the file was stored, and a second
+  copy under the same transaction might be linked too. `attach_files` takes no cancel — the
+  files are already up, and an unsent patch lets them expire.
 - **`POST /files` requires `content_hash`, and the spec does not say so.**
   `FilePost` lists no required fields, so we sent only `filename` + `content` and a live
   instance rejected **every** upload with

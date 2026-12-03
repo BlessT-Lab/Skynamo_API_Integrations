@@ -2,3 +2,4 @@ requests
 customtkinter
 keyring
 questionary
+Pillow

@@ -71,6 +71,7 @@ try:
     assert app.img_tree is not None
     assert app.img_replace_var.get() is False   # replace mode off by default
     assert app.img_move_var.get() is False      # filing is opt-in
+    assert app.img_shrink_var.get() is True     # shrinking is on by default
     # Manage Images tab: key widgets exist and start disabled
     assert app.mgmt_delete_btn.cget("state") == "disabled"
     assert app.mgmt_cancel_btn.cget("state") == "disabled"
@@ -123,6 +124,7 @@ try:
                                       "lat": -26.1, "lng": 28.0}}},
         "image_replace_existing": True,
         "image_move_processed": True,
+        "image_shrink_large": False,
         "route_options": {"n_days": "4", "max_stops": "9",
                           "weekdays": [0, 1, 2, 3, 5],
                           "holidays": "2026-12-25", "count_any_rep": True},
@@ -131,6 +133,7 @@ try:
     app.update_idletasks()
     assert app.img_replace_var.get() is True
     assert app.img_move_var.get() is True
+    assert app.img_shrink_var.get() is False, "a saved opt-out is kept"
     # The instance name is never loaded back...
     for entry in (app.instance_entry, app.img_instance_entry,
                   app.route_instance_entry):

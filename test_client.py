@@ -17,7 +17,7 @@ import requests
 from datetime import date
 
 from skynamo_geo.client import (
-    SkynamoClient, content_hash_b64, create_date_filter,
+    CANCELLED, SkynamoClient, content_hash_b64, create_date_filter,
 )
 from skynamo_geo.config import (
     API_BASE, FILE_HASH_ALGORITHM, PAGE_SIZE, PUBLIC_API_BACKOFF_SECONDS,
@@ -373,6 +373,62 @@ assert visit is None and status == 404 and s.calls[0][1].endswith("/55")
 s = FakeSession([FakeResponse(200, {"data": [{"id": 55}]})])
 visit, err, status = make_client(s).get_scheduled_visit(55)
 assert visit == {"id": 55} and status == 200
+
+# ---------------------------------------------------------------------------
+# Writes under parallel uploads: a 429 is waited out, not reported as a failure
+# ---------------------------------------------------------------------------
+OK_FILE = FakeResponse(200, {"data": [{"id": "g9"}]})
+
+# POST /files: 429 -> wait Retry-After -> retried, same body both times.
+slept = []
+s = FakeSession([FakeResponse(429, None, text="slow down",
+                              headers={"Retry-After": "3"}), OK_FILE])
+guid, err = make_client(s).upload_file("ABC.png", "Ym9keQ==",
+                                       transaction_id=5, sleep=slept.append)
+assert (guid, err) == ("g9", ""), (guid, err)
+assert len(s.calls) == 2 and sum(slept) == 3.0, (s.calls, slept)
+assert body_of(s.calls[0]) == body_of(s.calls[1])
+
+# ...but a 503 is NOT retried for an upload: we cannot tell whether the file
+# was stored, and a second copy under the same transaction is not worth it.
+s = FakeSession([FakeResponse(503, None, text="busy"), OK_FILE])
+guid, err = make_client(s).upload_file("ABC.png", "Ym9keQ==", sleep=slept.append)
+assert guid is None and "503" in err and len(s.calls) == 1, (err, s.calls)
+
+# A cancel while waiting returns CANCELLED (the engine leaves the image
+# pending) and sends nothing more.
+slept = []
+s = FakeSession([FakeResponse(429, None, headers={"Retry-After": "30"}), OK_FILE])
+guid, err = make_client(s).upload_file(
+    "ABC.png", "Ym9keQ==", sleep=slept.append,
+    should_cancel=lambda: len(slept) >= 1)
+assert guid is None and err == CANCELLED and len(s.calls) == 1, (err, s.calls)
+
+# The retry cap still applies.
+s = FakeSession([FakeResponse(429, None, text="slow down")
+                 for _ in range(PUBLIC_API_MAX_RETRIES + 1)])
+guid, err = make_client(s).upload_file("ABC.png", "Ym9keQ==",
+                                       sleep=lambda _s: None)
+assert guid is None and "429" in err
+assert len(s.calls) == PUBLIC_API_MAX_RETRIES + 1
+
+# PATCH /products: both 429 and 503 are retried - it sets the whole list, so
+# sending it twice is harmless.
+for busy in (429, 503):
+    slept = []
+    s = FakeSession([FakeResponse(busy, None, text="busy"),
+                     FakeResponse(200, {"data": []})])
+    ok, err = make_client(s).attach_files("ABC", ["g1"], product_id=7,
+                                          transaction_id=5, sleep=slept.append)
+    assert ok and err == "" and len(s.calls) == 2, (busy, err, s.calls)
+    assert body_of(s.calls[0]) == body_of(s.calls[1])
+    assert sum(slept) == PUBLIC_API_BACKOFF_SECONDS, slept
+
+# ...and a wait beyond the cap is reported, not slept through.
+s = FakeSession([FakeResponse(429, None, headers={"Retry-After": "3600"})])
+ok, err = make_client(s).attach_files("ABC", ["g1"], product_id=7,
+                                      sleep=lambda _s: None)
+assert not ok and "3600" in err and len(s.calls) == 1, err
 
 client = SkynamoClient("acme", "secret-key")
 assert client.session.headers["X-API-CLIENT"] == "acme"

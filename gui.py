@@ -42,7 +42,8 @@ from skynamo_geo.config import (
     ROUTE_DEFAULT_MAX_STOPS, ROUTE_DEFAULT_ROAD_FACTOR,
     ROUTE_DEFAULT_SERVICE_MINUTES, ROUTE_DEFAULT_SPEED_KMH,
     STATUS_RT_OUT_OF_RANGE, STATUS_RT_OVER_CAPACITY, STATUS_RT_PLANNED,
-    IMAGE_FOLDER_FAILED, IMAGE_FOLDER_SUCCESS,
+    IMAGE_FOLDER_FAILED, IMAGE_FOLDER_SUCCESS, IMAGE_SHRINK_OVER_BYTES,
+    IMAGE_UPLOAD_WORKERS,
     STATUS_UPDATED, STATUS_UPDATED_LOW_CONF, STATUS_SKIPPED_HAS_COORDS,
     STATUS_SKIPPED_NO_ADDRESS, STATUS_GEOCODE_FAILED, STATUS_UPDATE_FAILED,
     STATUS_PENDING, ADDRESS_ROLES, ADDRESS_ROLE_LABELS, DEFAULT_ROLE,
@@ -55,6 +56,7 @@ from skynamo_geo.customers import build_query, collect_custom_field_names
 from skynamo_geo.products import product_code as product_code_of
 from skynamo_geo.geocoder import NominatimGeocoder, GeocodeError
 from skynamo_geo.geocode_cache import CachedGeocoder, GeocodeCache
+from skynamo_geo.image_shrink import format_size
 from skynamo_geo.route_engine import (
     RepInput, RouteOptions, build_route_plan, load_planning_data,
     resolve_place, write_report as write_route_report,
@@ -679,6 +681,7 @@ class App(ctk.CTk):
         self.replace_var.set(bool(cfg.get("replace_existing", False)))
         self.img_replace_var.set(bool(cfg.get("image_replace_existing", False)))
         self.img_move_var.set(bool(cfg.get("image_move_processed", False)))
+        self.img_shrink_var.set(bool(cfg.get("image_shrink_large", True)))
         self._saved_fields = cfg.get("address_fields", [])
         self._saved_roles = cfg.get("field_roles", {}) or {}
         # Reporting tab: period + entity selection (never credentials).
@@ -1878,7 +1881,19 @@ class App(ctk.CTk):
             variable=self.img_move_var, checkbox_width=20, checkbox_height=20,
             corner_radius=5, border_color=BORDER, fg_color=ACCENT,
             hover_color=ACCENT_HOVER, text_color=TEXT).grid(
-            row=5, column=0, padx=14, pady=(0, 14), sticky="w")
+            row=5, column=0, padx=14, pady=(0, 4), sticky="w")
+
+        # On by default: a phone photo is several MB, and the bytes are most
+        # of an upload's time. Only what is sent changes, never the file.
+        self.img_shrink_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            folder,
+            text=f"Shrink photos over {format_size(IMAGE_SHRINK_OVER_BYTES)} "
+                 f"before uploading (faster; your files are not changed)",
+            variable=self.img_shrink_var, checkbox_width=20, checkbox_height=20,
+            corner_radius=5, border_color=BORDER, fg_color=ACCENT,
+            hover_color=ACCENT_HOVER, text_color=TEXT).grid(
+            row=6, column=0, padx=14, pady=(0, 14), sticky="w")
 
         # ----- Action bar -----
         actions = self._card(parent)
@@ -1973,6 +1988,7 @@ class App(ctk.CTk):
         cfg = settings.load_config()
         cfg["image_replace_existing"] = self.img_replace_var.get()
         cfg["image_move_processed"] = self.img_move_var.get()
+        cfg["image_shrink_large"] = self.img_shrink_var.get()
         settings.save_config(cfg)  # merge; never the API key or instance name
 
     # -- Image worker plumbing --------------------------------------------
@@ -2127,9 +2143,11 @@ class App(ctk.CTk):
             return
         replace = self.img_replace_var.get()
         move_processed = self.img_move_var.get()
+        shrink_over = IMAGE_SHRINK_OVER_BYTES if self.img_shrink_var.get() else 0
         self._persist_image_settings()
         self.img_log_line(
-            f"Uploading {len(to_upload)} images to Skynamo"
+            f"Uploading {len(to_upload)} images to Skynamo, "
+            f"{IMAGE_UPLOAD_WORKERS} products at a time"
             f"{' (replacing existing)' if replace else ''}...")
         if move_processed:
             self.img_log_line(
@@ -2141,6 +2159,7 @@ class App(ctk.CTk):
                 report_rows = image_engine.upload_images(
                     self.img_client, self.image_plans,
                     replace_existing=replace, move_processed=move_processed,
+                    shrink_over=shrink_over,
                     on_progress=lambda ev: self.img_queue.put(("progress", ev)),
                     should_cancel=self.img_cancel_event.is_set)
 
@@ -2150,6 +2169,9 @@ class App(ctk.CTk):
                     counts = image_engine.summarize(self.image_plans)
                     self.img_set_status(
                         self._img_summary_text(counts, preview=False))
+                    shrunk = image_engine.shrink_summary(self.image_plans)
+                    if shrunk:
+                        self.img_log_line(shrunk)
                     self._img_log_failures("Failures")
                     self._img_log_filing(move_processed)
                     self.img_log_line("Upload complete. Save the report if needed.")
@@ -2163,7 +2185,8 @@ class App(ctk.CTk):
     def on_img_cancel(self):
         self.img_cancel_event.set()
         self.img_set_status("Cancelling...")
-        self.img_log_line("Cancel requested - stopping after current item.")
+        self.img_log_line("Cancel requested - finishing the images already on "
+                          "their way, then stopping.")
 
     # -- Step 4: save report ----------------------------------------------
 

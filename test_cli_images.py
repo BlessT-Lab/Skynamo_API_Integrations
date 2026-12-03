@@ -11,6 +11,7 @@ litter the repo.
 """
 
 import io
+import itertools
 import os
 import shutil
 import sys
@@ -39,7 +40,7 @@ class FakeClient:
         self.upload_transactions = []
         self.guid_transaction = {}
         self.require_transaction = require_transaction
-        self._n = 0
+        self._n = itertools.count(1)
         self.upload_ok = upload_ok
         self.attach_ok = attach_ok
         # a live instance rejects a ProductPatch with no id
@@ -55,13 +56,13 @@ class FakeClient:
         return self.products
 
     def upload_file(self, filename, content_b64, content_hash=None,
-                    transaction_id=None):
+                    transaction_id=None, should_cancel=None):
         self.uploaded.append(filename)
         self.upload_transactions.append(transaction_id)
         if not self.upload_ok:
             return None, "upload boom"
-        self._n += 1
-        guid = f"guid-{self._n}"
+        # uploads run on several threads; next() on a count is atomic
+        guid = f"guid-{next(self._n)}"
         self.guid_transaction[guid] = transaction_id
         return guid, ""
 

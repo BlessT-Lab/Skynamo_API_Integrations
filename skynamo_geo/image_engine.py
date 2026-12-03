@@ -19,11 +19,17 @@ should_cancel(), the same contracts the GUI worker thread already drives.
 
 import base64
 import os
+import queue
 import random
 import re
 import shutil
+import threading
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from . import reports
+from .client import CANCELLED, content_hash_b64
+from .image_shrink import format_size, shrink_image
 from .reports import summarize  # re-exported: callers use image_engine.summarize
 from .reports import (  # shared; see reports.py
     append_note as _append_note, never_cancel as _never_cancel,
@@ -31,7 +37,7 @@ from .reports import (  # shared; see reports.py
 )
 from .config import (
     ATTACHED_IMAGE_REPORT_FIELDNAMES, IMAGE_FAILURE_STATUSES,
-    IMAGE_FOLDER_BY_STATUS,
+    IMAGE_FOLDER_BY_STATUS, IMAGE_SHRINK_OVER_BYTES, IMAGE_UPLOAD_WORKERS,
     IMAGE_REPORT_FIELDNAMES, STATUS_ATT_DELETE_FAILED, STATUS_ATT_DELETED,
     STATUS_ATT_FETCH_FAILED, STATUS_ATT_LOADED, STATUS_IMG_AMBIGUOUS,
     STATUS_IMG_BAD_FORMAT, STATUS_IMG_NO_MATCH, STATUS_IMG_PENDING,
@@ -88,6 +94,8 @@ class ImagePlan:
         self.include = False        # whether upload_images should process it
         self.moved_to = ""          # "Successful/ABC.png" once filed away
         self.filing_error = ""      # why the move failed, if it did
+        self.original_bytes = 0     # size on disk, once read for upload
+        self.uploaded_bytes = 0     # size sent - smaller if it was shrunk
         # Why this image failed, with no per-image specifics in it, so a bulk
         # failure groups into one line. The specifics stay in `notes`.
         self.error = ""
@@ -195,7 +203,9 @@ def _flag_duplicate_sequences(plans):
 
 
 def upload_images(client, plans, replace_existing=False, move_processed=False,
-                  on_progress=_noop, should_cancel=_never_cancel):
+                  on_progress=_noop, should_cancel=_never_cancel,
+                  workers=IMAGE_UPLOAD_WORKERS,
+                  shrink_over=IMAGE_SHRINK_OVER_BYTES):
     """Upload approved images and attach them to their products.
 
     Images are grouped by product and uploaded in sequence order. By default a
@@ -204,6 +214,20 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
     the product's files list is set to ONLY this run's uploads - any images it
     already had are dropped (detached). Returns report rows for every plan
     (skips and failures included).
+
+    Up to `workers` products upload at the same time. Products are
+    independent (each has its own transaction id and its own PATCH), and one
+    at a time a run spent most of its life waiting on the network. Within a
+    product, images still go up in sequence order and are attached together.
+    on_progress is only ever called on the calling thread, as before;
+    should_cancel is also called from the worker threads, so it must be
+    thread-safe (threading.Event.is_set is). On cancel, no new image starts;
+    a product that already uploaded some images still gets its PATCH, so those
+    are attached rather than left to expire.
+
+    Photos over `shrink_over` bytes are shrunk before upload (see
+    image_shrink); the files in the folder are never changed. Pass 0 or None
+    to send every file as it is.
 
     When move_processed is True, every image the run reached a verdict on is
     then filed into a Successful/ or Failed/ subfolder - see
@@ -222,84 +246,153 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
         group.sort(key=lambda p: sequence_sort_key(p.sequence))
 
     total = len(to_upload)
+    stop = threading.Event()
+
+    def cancelled():
+        if not stop.is_set() and should_cancel():
+            stop.set()
+        return stop.is_set()
+
+    # Workers post their per-image events here; this thread numbers them and
+    # hands them to on_progress, so a front-end never hears from a worker.
+    events = queue.Queue()
     done = 0
-    cancelled = False
-    for group in groups.values():
-        if cancelled:
-            break
-        product = group[0].product
-        existing = _dedupe(list(product.get("files") or []))
-        uploaded = []  # (plan, guid) for images that uploaded this round
-        # Uploads and the patch that links them must share this.
-        transaction_id = new_transaction_id()
-        for plan in group:
-            if should_cancel():
-                cancelled = True
-                break
+
+    def deliver():
+        nonlocal done
+        while True:
+            try:
+                event = events.get_nowait()
+            except queue.Empty:
+                return
             done += 1
-            guid, error = _upload_one(client, plan, transaction_id)
-            if guid:
-                plan.file_guid = guid
-                uploaded.append(plan)
-            else:
-                plan.status = STATUS_IMG_UPLOAD_FAILED
-                plan.notes = _append_note(plan.notes, error)
-                plan.error = f"upload rejected - {stable_cause(error)}"
-            on_progress({
-                "phase": "upload", "index": done, "total": total,
-                "name": plan.filename, "status": plan.status,
-                "message": plan.notes,
-            })
+            on_progress(dict(event, index=done, total=total))
 
-        if not uploaded:
-            continue
-        new_guids = [p.file_guid for p in uploaded]
-        if replace_existing:
-            desired = _dedupe(new_guids)
-            dropped = [g for g in existing if g not in desired]
-        else:
-            desired = _dedupe(existing + new_guids)
-            dropped = []
-        ok, error = client.attach_files(product_code(product), desired,
-                                        product_id=product.get("id"),
-                                        transaction_id=transaction_id)
-        # Probed once per product, not once per image.
-        attach_cause = None
-        for plan in uploaded:
-            if ok:
-                plan.status = STATUS_IMG_UPLOADED
-                if dropped:
-                    plan.notes = _append_note(
-                        plan.notes,
-                        f"replaced {len(dropped)} existing image(s)")
-            else:
-                if attach_cause is None:
-                    attach_cause = _attach_failure_cause(client, error,
-                                                         new_guids)
-                plan.status = STATUS_IMG_UPLOAD_FAILED
-                plan.notes = _append_note(plan.notes,
-                                          f"uploaded but not attached: {error}")
-                plan.error = attach_cause
+    pending = deque(groups.values())
+    workers = max(1, int(workers or 1))
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="image-upload") as pool:
+        running = set()
+        try:
+            while pending or running:
+                while pending and len(running) < workers and not cancelled():
+                    running.add(pool.submit(
+                        _upload_product, client, pending.popleft(),
+                        replace_existing, shrink_over, cancelled, events.put))
+                if not running:
+                    break                       # cancelled, nothing in flight
+                finished, running = wait(running, timeout=0.1,
+                                         return_when=FIRST_COMPLETED)
+                deliver()
+                for future in finished:
+                    future.result()             # re-raise a worker's crash
+        except BaseException:
+            stop.set()                          # let the others wind down
+            raise
+    deliver()
 
-    if move_processed and not (cancelled or should_cancel()):
+    if move_processed and not cancelled():
         file_processed_images(plans, on_progress=on_progress)
 
     return [p.to_report_row() for p in plans]
 
 
-def _upload_one(client, plan, transaction_id=None):
-    """Read, base64-encode and POST one image. Returns (guid, error).
+def _upload_product(client, group, replace_existing, shrink_over, cancelled,
+                    emit):
+    """Upload one product's images in order, then attach them. Worker thread.
 
-    transaction_id ties the upload to the patch that will attach it; without
-    it the returned guid never resolves.
+    Touches only this group's plans, so workers never share a plan.
+    """
+    product = group[0].product
+    existing = _dedupe(list(product.get("files") or []))
+    uploaded = []  # plans whose image uploaded this round
+    # Uploads and the patch that links them must share this.
+    transaction_id = new_transaction_id()
+    for plan in group:
+        if cancelled():
+            break
+        guid, error = _upload_one(client, plan, transaction_id,
+                                  shrink_over=shrink_over,
+                                  should_cancel=cancelled)
+        if error == CANCELLED:
+            break               # cancelled while waiting out a 429: not sent
+        if guid:
+            plan.file_guid = guid
+            uploaded.append(plan)
+        else:
+            plan.status = STATUS_IMG_UPLOAD_FAILED
+            plan.notes = _append_note(plan.notes, error)
+            plan.error = f"upload rejected - {stable_cause(error)}"
+        emit({"phase": "upload", "name": plan.filename,
+              "status": plan.status, "message": plan.notes})
+
+    if not uploaded:
+        return
+    new_guids = [p.file_guid for p in uploaded]
+    if replace_existing:
+        desired = _dedupe(new_guids)
+        dropped = [g for g in existing if g not in desired]
+    else:
+        desired = _dedupe(existing + new_guids)
+        dropped = []
+    ok, error = client.attach_files(product_code(product), desired,
+                                    product_id=product.get("id"),
+                                    transaction_id=transaction_id)
+    # Probed once per product, not once per image.
+    attach_cause = None
+    for plan in uploaded:
+        if ok:
+            plan.status = STATUS_IMG_UPLOADED
+            if dropped:
+                plan.notes = _append_note(
+                    plan.notes,
+                    f"replaced {len(dropped)} existing image(s)")
+        else:
+            if attach_cause is None:
+                attach_cause = _attach_failure_cause(client, error,
+                                                     new_guids)
+            plan.status = STATUS_IMG_UPLOAD_FAILED
+            plan.notes = _append_note(plan.notes,
+                                      f"uploaded but not attached: {error}")
+            plan.error = attach_cause
+
+
+def _upload_one(client, plan, transaction_id=None,
+                shrink_over=IMAGE_SHRINK_OVER_BYTES, should_cancel=None):
+    """Read, shrink if large, base64-encode and POST one image.
+
+    Returns (guid, error). transaction_id ties the upload to the patch that
+    will attach it; without it the returned guid never resolves. The hash is
+    of the bytes actually sent, so a shrunk photo hashes as itself.
     """
     try:
         with open(plan.path, "rb") as f:
-            content = base64.b64encode(f.read()).decode("ascii")
+            raw = f.read()
     except OSError as exc:
         return None, f"Could not read file: {exc}"
-    return client.upload_file(plan.filename, content,
-                              transaction_id=transaction_id)
+    data, note = shrink_image(raw, limit=shrink_over)
+    plan.original_bytes, plan.uploaded_bytes = len(raw), len(data)
+    if note:
+        plan.notes = _append_note(plan.notes, note)
+    return client.upload_file(plan.filename,
+                              base64.b64encode(data).decode("ascii"),
+                              content_hash=content_hash_b64(data),
+                              transaction_id=transaction_id,
+                              should_cancel=should_cancel)
+
+
+def shrink_summary(plans):
+    """One line on the photos shrunk before upload, or "" if none were."""
+    shrunk = [p for p in plans
+              if p.uploaded_bytes and p.uploaded_bytes < p.original_bytes]
+    if not shrunk:
+        return ""
+    before = sum(p.original_bytes for p in shrunk)
+    after = sum(p.uploaded_bytes for p in shrunk)
+    return (f"Shrank {len(shrunk)} photo(s) over "
+            f"{format_size(IMAGE_SHRINK_OVER_BYTES)} before uploading: "
+            f"{format_size(before)} became {format_size(after)}. "
+            f"The files in the folder are unchanged.")
 
 
 # Anything the API quoted back at us - a file guid, a code - is per-item, so it

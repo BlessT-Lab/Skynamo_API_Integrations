@@ -53,7 +53,10 @@ from skynamo_geo.config import (
 )
 from skynamo_geo.customers import build_query, collect_custom_field_names
 from skynamo_geo import settings
-from skynamo_geo.config import GEOCODE_CACHE_FILE
+from skynamo_geo.config import (
+    GEOCODE_CACHE_FILE, IMAGE_SHRINK_OVER_BYTES, IMAGE_UPLOAD_WORKERS,
+)
+from skynamo_geo.image_shrink import format_size
 from skynamo_geo.geocode_cache import CachedGeocoder, GeocodeCache
 from skynamo_geo.geocoder import (
     GeocodeError, GeocodeUnavailable, NominatimGeocoder,
@@ -472,13 +475,18 @@ def run_image_import(client):
         state = "FAILED" if ev["status"] == STATUS_IMG_UPLOAD_FAILED else "sent"
         print(f"  [{ev['index']}/{ev['total']}] {ev['name']} -> {state}")
 
-    print("\nUploading...\n")
+    print(f"\nUploading, {IMAGE_UPLOAD_WORKERS} products at a time. Photos "
+          f"over {format_size(IMAGE_SHRINK_OVER_BYTES)} are shrunk first; "
+          f"the files in the folder are not changed.\n")
     report_rows = image_engine.upload_images(
         client, plans, replace_existing=replace_existing,
         move_processed=move_processed, on_progress=on_upload)
 
     # --- Report ---
     counts = image_engine.summarize(plans)
+    shrunk = image_engine.shrink_summary(plans)
+    if shrunk:
+        print(f"\n  {shrunk}")
     print_counts("UPLOAD SUMMARY", counts, [
         ("Uploaded", STATUS_IMG_UPLOADED),
         ("Upload failed", STATUS_IMG_UPLOAD_FAILED),

@@ -72,6 +72,7 @@ GeoLocation_Script/
     products.py             # image helpers (filename parsing, code escaping, matching, format sniff)
     engine.py               # geocode_customers + write_locations + report (geolocation core)
     image_engine.py         # scan_images + upload_images + list_attached_images + delete_selected_images (product-image core)
+    image_shrink.py         # shrinks photos over 1.5 MB before upload (the file is not changed)
     reports.py              # shared summarize() + write_report() used by every engine
     reporting_config.py     # Reporting API registry: endpoints, periods, rate limits, entities
     reporting_client.py     # ReportingClient: OAuth2 token cache, per-period throttle, filter builder
@@ -89,6 +90,7 @@ GeoLocation_Script/
   test_products.py          # image filename parsing/escaping/matching (offline)
   test_client.py            # Public API request bodies (fake session, offline)
   test_image_engine.py      # image engine preview/commit (mocked client, offline)
+  test_image_shrink.py      # shrinking photos over 1.5 MB before upload (offline)
   test_cli_images.py        # CLI image flows: scripted prompts, fake client (offline)
   test_reporting_client.py  # OAuth/token/throttle/filter building (fake session, offline)
   test_report_store.py      # SQLite schema/upsert/bookmarks (in-memory, offline)
@@ -335,6 +337,20 @@ shows up as every image uploading and then failing to attach.
 Images for one product upload in sequence order. The preview table shows an
 **Existing** column (how many images the matched product already has).
 
+**Speed.** Four products upload at the same time (each product's own images
+still go up in order). If Skynamo answers "too many requests" the tool waits as
+long as it is asked to and tries again, rather than failing the image. Cancel
+lets the images already on their way finish (and attaches them), then stops.
+
+**Large photos are shrunk first (on by default).** Any photo over **1.5 MB** is
+re-encoded smaller before it is sent: it stays the same format, its longest side
+comes down to 2048 px (smaller still if needed to get under 1.5 MB, but never
+below 800 px), and it is never made bigger. A photo taken sideways is turned
+the right way up, and the camera metadata, including any GPS position, is not
+sent. **Only what is sent changes — the file in your folder is untouched.**
+Each shrunk image's report note says by how much, and the log totals it. Untick
+**"Shrink photos over 1.5 MB before uploading"** to send every file as it is.
+
 **Merge (default):** the tool sends the **union** of the product's existing
 files plus the new ones, so images already on the product are preserved.
 
@@ -530,6 +546,7 @@ py test_geocode_cache.py # lookup cache: cancel then resume, expiry, failure-saf
 py test_products.py      # image filename parsing/escaping/matching/format sniff
 py test_client.py        # Public API: exact PATCH/POST bodies, error and network paths
 py test_image_engine.py  # image engine: match/upload, replace mode, list/remove attached images
+py test_image_shrink.py  # shrinking photos over 1.5 MB before upload
 py test_cli_images.py    # CLI image flows: confirmation gating, deselection, replace warning
 py test_reporting_client.py  # OAuth token cache/refresh, 401 retry, 429 backoff, throttle, filters
 py test_report_store.py      # schema from registry, idempotent upsert, period-scoped bookmarks
@@ -726,6 +743,16 @@ the whole store is empty, the tab tells you to run an extract first.
 
 ## 14. Change log
 
+- **v2.16.0** (2026-12-03) — **Faster product-image uploads.** Four products
+  now upload at the same time instead of one image after another, and a photo
+  over 1.5 MB is shrunk before it is sent (on by default; untick "Shrink photos
+  over 1.5 MB before uploading" to turn it off). The shrunk copy keeps its
+  format, is at most 2048 px on its longest side, is turned the right way up,
+  and carries no camera metadata (so no GPS position); the file in the folder is
+  never changed. If Skynamo says "too many requests", the upload or attach now
+  waits and retries instead of failing. Cancel finishes the images already on
+  their way and attaches them, so nothing uploaded is left to expire. Pillow is
+  now a listed requirement.
 - **v2.15.0** (2026-11-26) — **A cancelled geocoding run is no longer lost.**
   Every OpenStreetMap answer is saved on this PC
   (`%APPDATA%\SkynamoGeo\geocode_cache.db`) the moment it arrives. Preview

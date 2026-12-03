@@ -37,6 +37,10 @@ def create_date_filter(since):
     return json.dumps([f"greater_than_equals(create_date,{since.isoformat()})"])
 
 
+# The error a request returns when a cancel interrupted its backoff wait.
+CANCELLED = "Cancelled"
+
+
 def _wait(seconds, sleep, should_cancel):
     """Sleep `seconds` in slices. False if should_cancel fired meanwhile."""
     remaining = seconds
@@ -136,21 +140,25 @@ class SkynamoClient:
     # fetch_all_customers/fetch_all_products: a route plan reads five
     # endpoints, and one failing must be reportable rather than fatal.
 
-    def _get(self, path, params=None, sleep=time.sleep, should_cancel=None):
-        """GET with backoff on 429/503. Returns (body, error, status).
+    def _send(self, method, path, retry_on=(429, 503), sleep=time.sleep,
+              should_cancel=None, **kwargs):
+        """One request, retried on `retry_on` statuses. Returns (resp, error, status).
 
-        The wait is bounded by PUBLIC_API_MAX_RETRY_WAIT and is sliced so
-        should_cancel is honoured while waiting - a Retry-After of an hour
-        must not hold the run, or the Cancel button, hostage.
+        `resp` is the final response, whatever its status, when error is "".
+        The wait honours Retry-After, is bounded by PUBLIC_API_MAX_RETRY_WAIT
+        and is sliced so should_cancel is honoured while waiting - a
+        Retry-After of an hour must not hold the run, or the Cancel button,
+        hostage. A cancelled wait returns error == CANCELLED.
         """
+        request = getattr(self.session, method)
         attempt = 0
         while True:
             try:
-                resp = self.session.get(f"{API_BASE}{path}", params=params,
-                                        timeout=REQUEST_TIMEOUT)
+                resp = request(f"{API_BASE}{path}", timeout=REQUEST_TIMEOUT,
+                               **kwargs)
             except requests.RequestException as exc:
                 return None, f"Connection error: {exc}", None
-            if resp.status_code in (429, 503) and attempt < PUBLIC_API_MAX_RETRIES:
+            if resp.status_code in retry_on and attempt < PUBLIC_API_MAX_RETRIES:
                 attempt += 1
                 try:
                     wait = float(resp.headers.get("Retry-After", ""))
@@ -162,15 +170,23 @@ class SkynamoClient:
                             f"{wait:.0f} seconds before retrying - try again later",
                             resp.status_code)
                 if not _wait(max(0.0, wait), sleep, should_cancel):
-                    return None, "Cancelled", None
+                    return None, CANCELLED, None
                 continue
-            if not resp.ok:
-                return (None, f"HTTP {resp.status_code}: {resp.text[:500]}",
-                        resp.status_code)
-            try:
-                return resp.json(), "", resp.status_code
-            except ValueError:
-                return None, f"Malformed response from {path}", resp.status_code
+            return resp, "", resp.status_code
+
+    def _get(self, path, params=None, sleep=time.sleep, should_cancel=None):
+        """GET with backoff on 429/503. Returns (body, error, status)."""
+        resp, error, status = self._send("get", path, params=params,
+                                         sleep=sleep,
+                                         should_cancel=should_cancel)
+        if error:
+            return None, error, status
+        if not resp.ok:
+            return None, f"HTTP {status}: {resp.text[:500]}", status
+        try:
+            return resp.json(), "", status
+        except ValueError:
+            return None, f"Malformed response from {path}", status
 
     def _fetch_all(self, path, filters=None, on_page=None, should_cancel=None,
                    sleep=time.sleep):
@@ -346,7 +362,7 @@ class SkynamoClient:
         return products
 
     def upload_file(self, filename, content_b64, content_hash=None,
-                    transaction_id=None):
+                    transaction_id=None, should_cancel=None, sleep=time.sleep):
         """POST a base64-encoded file to /files. Returns (guid, error_message).
 
         On success guid is the created file's GUID (from the response's
@@ -362,6 +378,12 @@ class SkynamoClient:
         attaches it. Until that link is made the file's guid does not resolve -
         GET /files/{guid} 404s and a patch listing it answers "P023: File guid
         ... not found" - so an upload meant for a product must carry one.
+
+        A 429 is waited out and retried - uploads run several at a time, and
+        the API's rate limits are undocumented. A 503 is not: for a POST we
+        cannot tell whether the file was stored, and a second copy under the
+        same transaction is not worth the risk. A cancel during that wait
+        returns error == CANCELLED, so the caller can leave the image pending.
         """
         if content_hash is None:
             try:
@@ -371,18 +393,15 @@ class SkynamoClient:
                 # every other failure here is, and the engine relies on that
                 # to fail one image instead of the whole run.
                 return None, f"Could not hash the file content: {exc}"
-        try:
-            body = {"filename": filename, "content": content_b64,
-                    "content_hash": content_hash}
-            if transaction_id is not None:
-                body["transaction_id"] = transaction_id
-            resp = self.session.post(
-                f"{API_BASE}/files",
-                json=body,
-                timeout=REQUEST_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            return None, f"Connection error: {exc}"
+        body = {"filename": filename, "content": content_b64,
+                "content_hash": content_hash}
+        if transaction_id is not None:
+            body["transaction_id"] = transaction_id
+        resp, error, _status = self._send("post", "/files", json=body,
+                                          retry_on=(429,), sleep=sleep,
+                                          should_cancel=should_cancel)
+        if error:
+            return None, error
         if not resp.ok:
             return None, f"HTTP {resp.status_code}: {resp.text[:500]}"
         try:
@@ -418,7 +437,7 @@ class SkynamoClient:
         return data[0], ""
 
     def attach_files(self, product_code, file_guids, product_id=None,
-                     transaction_id=None):
+                     transaction_id=None, sleep=time.sleep):
         """PATCH a product's `files` list. Returns (ok, error_message).
 
         Mirrors update_location: the API accepts updates only on the collection
@@ -440,20 +459,21 @@ class SkynamoClient:
         with files in order to link files to a product"). Listing the guids
         without it is rejected with "P023: File guid ... not found", because an
         unlinked file's guid does not resolve.
+
+        429 and 503 are waited out and retried: the patch sets the whole list,
+        so sending it twice is harmless. There is deliberately no cancel - the
+        product's files are already uploaded, and an unsent patch would leave
+        them to expire unattached.
         """
         key = ({"id": product_id} if product_id is not None
                else {"code": product_code})
         patch = dict(key, files=[str(g) for g in file_guids])
         if transaction_id is not None:
             patch["transaction_id"] = transaction_id
-        try:
-            resp = self.session.patch(
-                f"{API_BASE}/products",
-                json=[patch],
-                timeout=REQUEST_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            return False, f"Connection error: {exc}"
+        resp, error, _status = self._send("patch", "/products", json=[patch],
+                                          sleep=sleep)
+        if error:
+            return False, error
         if resp.ok:
             return True, ""
         keyed = "id" if product_id is not None else "code"

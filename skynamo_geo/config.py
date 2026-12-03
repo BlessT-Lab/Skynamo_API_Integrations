@@ -116,6 +116,22 @@ JPEG_SIGNATURE = b"\xff\xd8\xff"
 # bytes. diag_image_upload.py probes the alternatives against a live instance.
 FILE_HASH_ALGORITHM = "md5"
 
+# How many products upload at once. Each product is independent - its own
+# transaction id, its own PATCH - so they can run side by side; one at a time,
+# a run spent most of its time waiting on the network. Kept modest because the
+# Public API's rate limits are undocumented: a 429 is waited out and retried
+# (see SkynamoClient._send), and more workers would just mean more of those.
+IMAGE_UPLOAD_WORKERS = 4
+
+# Photos larger than this are shrunk before upload (the file in the folder is
+# never changed). A phone photo is 3-8 MB and goes up base64-encoded, a third
+# bigger again; at product-image size it is a few hundred KB. MB as Windows
+# Explorer counts it (1024 x 1024), so "over 1.5 MB" matches what the user sees.
+IMAGE_SHRINK_OVER_BYTES = int(1.5 * 1024 * 1024)
+IMAGE_SHRINK_MAX_EDGE = 2048        # longest side after shrinking, in pixels
+IMAGE_SHRINK_MIN_EDGE = 800         # never shrink below this to hit the size
+IMAGE_SHRINK_JPEG_QUALITY = 85
+
 # A product code may contain characters that can't appear in a filename; each is
 # represented by a hyphen. To match a filename back to its product we apply this
 # same forward transform to every known product code (see products.py).

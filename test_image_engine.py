@@ -4,6 +4,7 @@ sequence order, preserving each product's existing files; and, when asked,
 files every processed image into a Successful/ or Failed/ subfolder. Uses a
 fake client and a temp folder of image fixtures - no network."""
 
+import itertools
 import os
 import shutil
 import tempfile
@@ -37,7 +38,7 @@ class FakeClient:
         # A live instance will not attach a file that is not linked by its
         # transaction; set this to hold the engine to that.
         self.require_transaction = require_transaction
-        self._n = 0
+        self._n = itertools.count(1)
         self.upload_ok = upload_ok
         self.attach_ok = attach_ok
         # A live instance rejects a ProductPatch with no id (it is the declared
@@ -47,13 +48,13 @@ class FakeClient:
         self.files_by_guid = files_by_guid or {}
 
     def upload_file(self, filename, content_b64, content_hash=None,
-                    transaction_id=None):
+                    transaction_id=None, should_cancel=None):
         self.uploaded.append((filename, content_b64))
         self.upload_transactions.append(transaction_id)
         if not self.upload_ok:
             return None, "upload boom"
-        self._n += 1
-        guid = f"guid-{self._n}"
+        # uploads run on several threads; next() on a count is atomic
+        guid = f"guid-{next(self._n)}"
         # Remember which transaction each guid belongs to, the way the API does.
         self.guid_transaction[guid] = transaction_id
         return guid, ""
@@ -645,6 +646,216 @@ try:
     assert unique_destination(f7, "plain") == os.path.join(f7, "plain (2)")
 finally:
     shutil.rmtree(f7, ignore_errors=True)
+
+
+# ===========================================================================
+# Parallel uploads: several products at once, each product still in order
+# ===========================================================================
+import base64 as _b64          # noqa: E402
+import io as _io               # noqa: E402
+import threading               # noqa: E402
+
+from skynamo_geo.client import CANCELLED, content_hash_b64   # noqa: E402
+from skynamo_geo.config import (                              # noqa: E402
+    IMAGE_SHRINK_OVER_BYTES, IMAGE_UPLOAD_WORKERS,
+)
+
+MANY = [{"id": 100 + i, "code": f"P{i}", "name": f"Prod {i}", "files": []}
+        for i in range(8)]
+
+
+def many_folder(images_per_product=2, data=PNG):
+    tmp = tempfile.mkdtemp(prefix="skynamo_par_")
+    for product in MANY:
+        for seq in range(1, images_per_product + 1):
+            with open(os.path.join(tmp, f"{product['code']}_{seq}.png"),
+                      "wb") as f:
+                f.write(data)
+    return tmp
+
+
+class Concurrency(FakeClient):
+    """Counts how many uploads are in flight at once, and on which threads."""
+
+    def __init__(self, hold=0.05, **kw):
+        super().__init__(**kw)
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.peak = 0
+        self.hold = threading.Event()
+        self.hold_for = hold
+        self.order_by_product = {}
+
+    def upload_file(self, filename, content_b64, content_hash=None,
+                    transaction_id=None, should_cancel=None):
+        with self.lock:
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            self.order_by_product.setdefault(filename.split("_")[0],
+                                             []).append(filename)
+        self.hold.wait(self.hold_for)     # long enough for the others to start
+        try:
+            return super().upload_file(filename, content_b64, content_hash,
+                                       transaction_id)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
+fp = many_folder()
+try:
+    assert IMAGE_UPLOAD_WORKERS == 4
+    par = Concurrency(require_product_id=True, require_transaction=True)
+    plans_p = image_engine.scan_images(MANY, fp)
+    events = []
+    caller = threading.current_thread()
+    seen_threads = set()
+
+    def record(ev):
+        seen_threads.add(threading.current_thread())
+        events.append(ev)
+
+    image_engine.upload_images(par, plans_p, on_progress=record)
+    assert par.peak == IMAGE_UPLOAD_WORKERS, par.peak
+    assert all(p.status == STATUS_IMG_UPLOADED for p in plans_p), \
+        [(p.filename, p.status, p.notes) for p in plans_p]
+    # every product patched once, with its own images, under its own transaction
+    assert sorted(c for c, _ in par.attached) == sorted(p["code"] for p in MANY)
+    assert len(set(par.attach_transactions)) == len(MANY)
+    # within a product, images still go up in sequence order
+    for code, names in par.order_by_product.items():
+        assert names == [f"{code}_1.png", f"{code}_2.png"], names
+    # progress: only ever on the caller's thread, numbered 1..N without gaps
+    assert seen_threads == {caller}, seen_threads
+    assert [e["index"] for e in events] == list(range(1, 17)), events
+    assert all(e["total"] == 16 and e["phase"] == "upload" for e in events)
+
+    # workers=1 is the old one-at-a-time behaviour
+    one = Concurrency()
+    image_engine.upload_images(one, image_engine.scan_images(MANY, fp),
+                               workers=1)
+    assert one.peak == 1 and len(one.attached) == len(MANY)
+
+    # --- cancel: nothing new starts, and nothing uploaded is left unattached --
+    stop = threading.Event()
+
+    class StopAfterThree(Concurrency):
+        def upload_file(self, *a, **kw):
+            result = super().upload_file(*a, **kw)
+            if len(self.uploaded) >= 3:
+                stop.set()
+            return result
+
+    sc = StopAfterThree()
+    plans_c = image_engine.scan_images(MANY, fp)
+    image_engine.upload_images(sc, plans_c, should_cancel=stop.is_set,
+                               move_processed=True)
+    sent = len(sc.uploaded)
+    assert 3 <= sent <= 3 + IMAGE_UPLOAD_WORKERS, sent
+    attached_guids = {g for _c, files in sc.attached for g in files}
+    sent_guids = {p.file_guid for p in plans_c if p.file_guid}
+    assert sent_guids == attached_guids, "an uploaded image left to expire"
+    assert all(p.status == STATUS_IMG_UPLOADED for p in plans_c if p.file_guid)
+    assert sum(p.status == STATUS_IMG_PENDING for p in plans_c) == 16 - sent
+    assert not os.path.isdir(os.path.join(fp, IMAGE_FOLDER_SUCCESS)), \
+        "a cancelled run files nothing"
+
+    # cancelled while waiting out a 429: the image was not sent, so it stays
+    # pending (not failed), and the product's earlier images are still attached
+    class CancelledMidWait(FakeClient):
+        def upload_file(self, filename, *a, **kw):
+            if filename == "P0_2.png":
+                return None, CANCELLED
+            return super().upload_file(filename, *a, **kw)
+
+    cw = CancelledMidWait()
+    plans_w = image_engine.scan_images(MANY[:1], fp)
+    image_engine.upload_images(cw, plans_w)
+    by = {p.filename: p for p in plans_w}
+    assert by["P0_1.png"].status == STATUS_IMG_UPLOADED
+    assert by["P0_2.png"].status == STATUS_IMG_PENDING, by["P0_2.png"].status
+    assert by["P0_2.png"].error == ""
+    assert cw.attached == [("P0", [by["P0_1.png"].file_guid])]
+
+    # a worker that crashes surfaces in the caller, as it always did
+    class Crashes(FakeClient):
+        def upload_file(self, *a, **kw):
+            raise RuntimeError("bug in a worker")
+
+    try:
+        image_engine.upload_images(Crashes(), image_engine.scan_images(MANY, fp))
+        raise AssertionError("a worker's exception was swallowed")
+    except RuntimeError as exc:
+        assert "bug in a worker" in str(exc)
+finally:
+    shutil.rmtree(fp, ignore_errors=True)
+
+
+# ===========================================================================
+# Shrinking photos over 1.5 MB before upload
+# ===========================================================================
+from PIL import Image  # noqa: E402
+
+photo = Image.merge("RGB", [Image.linear_gradient("L").resize((4000, 3000)),
+                            Image.effect_noise((4000, 3000), 40),
+                            Image.linear_gradient("L").resize((4000, 3000))])
+buf = _io.BytesIO()
+photo.save(buf, "JPEG", quality=98)
+BIG = buf.getvalue()
+assert len(BIG) > IMAGE_SHRINK_OVER_BYTES
+
+fs = tempfile.mkdtemp(prefix="skynamo_shrink_")
+try:
+    with open(os.path.join(fs, "ABC.jpg"), "wb") as f:
+        f.write(BIG)
+    with open(os.path.join(fs, "XYZ.png"), "wb") as f:
+        f.write(PNG)                                  # tiny - untouched
+
+    class Hashes(FakeClient):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.hashes = {}
+
+        def upload_file(self, filename, content_b64, content_hash=None,
+                        transaction_id=None, should_cancel=None):
+            self.hashes[filename] = content_hash
+            return super().upload_file(filename, content_b64, content_hash,
+                                       transaction_id)
+
+    hc = Hashes()
+    plans_s = image_engine.scan_images(PRODUCTS, fs)
+    image_engine.upload_images(hc, plans_s)
+    sent = {name: _b64.b64decode(c) for name, c in hc.uploaded}
+    by = {p.filename: p for p in plans_s}
+
+    assert len(sent["ABC.jpg"]) <= IMAGE_SHRINK_OVER_BYTES
+    assert Image.open(_io.BytesIO(sent["ABC.jpg"])).format == "JPEG"
+    assert hc.hashes["ABC.jpg"] == content_hash_b64(sent["ABC.jpg"]), \
+        "the hash must be of the bytes actually sent"
+    assert "shrunk from" in by["ABC.jpg"].notes, by["ABC.jpg"].notes
+    assert by["ABC.jpg"].status == STATUS_IMG_UPLOADED
+    assert (by["ABC.jpg"].original_bytes, by["ABC.jpg"].uploaded_bytes) == \
+        (len(BIG), len(sent["ABC.jpg"]))
+    with open(os.path.join(fs, "ABC.jpg"), "rb") as f:
+        assert f.read() == BIG, "the file in the folder is never changed"
+
+    assert sent["XYZ.png"] == PNG and "shrunk" not in by["XYZ.png"].notes
+    assert hc.hashes["XYZ.png"] == content_hash_b64(PNG)
+
+    line = image_engine.shrink_summary(plans_s)
+    assert line.startswith("Shrank 1 photo(s) over 1.5 MB before uploading: ")
+    assert "unchanged" in line, line
+    assert image_engine.shrink_summary(image_engine.scan_images(PRODUCTS, fs)) \
+        == "", "nothing uploaded yet, nothing to say"
+
+    # shrink_over=0 sends every file exactly as it is
+    raw = Hashes()
+    plans_raw = image_engine.scan_images(PRODUCTS, fs)
+    image_engine.upload_images(raw, plans_raw, shrink_over=0)
+    assert dict(raw.uploaded)["ABC.jpg"] == _b64.b64encode(BIG).decode("ascii")
+    assert image_engine.shrink_summary(plans_raw) == ""
+finally:
+    shutil.rmtree(fs, ignore_errors=True)
 
 
 # --- list_attached_images: resolves names, no writes, flags fetch failures ---
