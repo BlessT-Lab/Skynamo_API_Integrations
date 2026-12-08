@@ -17,7 +17,7 @@ import requests
 from datetime import date
 
 from skynamo_geo.client import (
-    CANCELLED, SkynamoClient, content_hash_b64, create_date_filter,
+    CANCELLED, QUOTA_EXHAUSTED, SkynamoClient, is_quota_exhausted, content_hash_b64, create_date_filter,
 )
 from skynamo_geo.config import (
     API_BASE, FILE_HASH_ALGORITHM, PAGE_SIZE, PUBLIC_API_BACKOFF_SECONDS,
@@ -430,8 +430,64 @@ ok, err = make_client(s).attach_files("ABC", ["g1"], product_id=7,
                                       sleep=lambda _s: None)
 assert not ok and "3600" in err and len(s.calls) == 1, err
 
+# --- The key's daily call limit (API Gateway: 429 {"message":"Limit Exceeded"})
+LIMIT = FakeResponse(429, {"message": "Limit Exceeded"})
+THROTTLE = FakeResponse(429, {"message": "Too Many Requests"})
+assert is_quota_exhausted(LIMIT)
+assert is_quota_exhausted(FakeResponse(403, {"message": "Limit Exceeded"}))
+assert not is_quota_exhausted(THROTTLE)
+assert not is_quota_exhausted(FakeResponse(403, {"message": "Forbidden"}))
+assert not is_quota_exhausted(FakeResponse(200, {"message": "Limit Exceeded"}))
+
+# Never retried - it stays spent until tomorrow - and reported as itself, for
+# uploads, patches and reads alike.
+slept = []
+s = FakeSession([LIMIT, OK_FILE])
+guid, err = make_client(s).upload_file("ABC.png", "Ym9keQ==",
+                                       sleep=slept.append)
+assert (guid, err) == (None, QUOTA_EXHAUSTED) and len(s.calls) == 1, err
+assert slept == []
+s = FakeSession([LIMIT])
+ok, err = make_client(s).attach_files("ABC", ["g1"], product_id=7,
+                                      sleep=slept.append)
+assert (ok, err) == (False, QUOTA_EXHAUSTED) and len(s.calls) == 1
+s = FakeSession([LIMIT])
+body, err, status = make_client(s)._get("/products", sleep=slept.append)
+assert err == QUOTA_EXHAUSTED and status == 429 and slept == []
+# ...while an ordinary throttle is still waited out.
+s = FakeSession([THROTTLE, OK_FILE])
+guid, err = make_client(s).upload_file("ABC.png", "Ym9keQ==",
+                                       sleep=slept.append)
+assert (guid, err) == ("g9", "") and len(s.calls) == 2
+
+# Connecting with a spent key says so, rather than "check your API key".
+s = FakeSession([LIMIT])
+ok, message = make_client(s).test_connection()
+assert not ok and "daily call limit" in message, message
+
 client = SkynamoClient("acme", "secret-key")
 assert client.session.headers["X-API-CLIENT"] == "acme"
 assert client.session.headers["X-API-KEY"] == "secret-key"
+client.set_api_key("second-key")
+assert client.session.headers["X-API-KEY"] == "second-key"
+assert client.session.headers["X-API-CLIENT"] == "acme"
+
+# try_api_key: a refused key is never left in place.
+s = FakeSession([FakeResponse(401, {"message": "Unauthorized"})])
+c = make_client(s)
+s.headers["X-API-KEY"] = "first-key"
+ok, message = c.try_api_key("typo-key")
+assert not ok and s.headers["X-API-KEY"] == "first-key", message
+s = FakeSession([LIMIT])
+c = make_client(s)
+s.headers["X-API-KEY"] = "first-key"
+ok, message = c.try_api_key("also-spent")
+assert not ok and "daily call limit" in message
+assert s.headers["X-API-KEY"] == "first-key"
+s = FakeSession([FakeResponse(200, {"data": []})])
+c = make_client(s)
+s.headers["X-API-KEY"] = "first-key"
+assert c.try_api_key("  fresh-key ")[0] and s.headers["X-API-KEY"] == "fresh-key"
+assert c.try_api_key("")[0] is False and len(s.calls) == 1   # no call spent
 
 print("All client tests passed")

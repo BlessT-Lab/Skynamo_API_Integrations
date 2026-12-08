@@ -400,6 +400,7 @@ class App(ctk.CTk):
 
         # ----- Product Images tab state -----
         self.img_client = None
+        self._img_key_dialog = None     # open while asking for another key
         self.products = []
         self.image_plans = []
         self.image_report_rows = []
@@ -2169,6 +2170,15 @@ class App(ctk.CTk):
                     self.img_log_line(payload)
                 elif kind == "status":
                     self.img_set_status(payload)
+                elif kind == "ask-key":
+                    self._img_ask_for_key(*payload)
+                elif kind == "key-ok":
+                    # what Connect will use next time too (never saved)
+                    self.img_skynamo_entry.delete(0, "end")
+                    self.img_skynamo_entry.insert(0, payload)
+                    self.img_log_line("New API key accepted - carrying on "
+                                      "with the upload.")
+                    self.img_set_status("New API key accepted - uploading...")
                 elif kind == "done":
                     payload()
                     self._img_set_busy(False)
@@ -2320,7 +2330,8 @@ class App(ctk.CTk):
                     replace_existing=replace, move_processed=move_processed,
                     shrink_over=shrink_over,
                     on_progress=lambda ev: self.img_queue.put(("progress", ev)),
-                    should_cancel=self.img_cancel_event.is_set)
+                    should_cancel=self.img_cancel_event.is_set,
+                    renew_key=self._img_renew_key)
 
                 def finish():
                     self.image_report_rows = report_rows
@@ -2331,6 +2342,10 @@ class App(ctk.CTk):
                     shrunk = image_engine.shrink_summary(self.image_plans)
                     if shrunk:
                         self.img_log_line(shrunk)
+                    held = image_engine.limit_summary(self.image_plans)
+                    if held:
+                        self.img_log.alert(held)
+                        self.img_set_status(held)
                     self._img_log_failures("Failures")
                     self._img_log_filing(move_processed)
                     self.img_log_line("Upload complete. Save the report if needed.")
@@ -2341,8 +2356,96 @@ class App(ctk.CTk):
 
         self._img_start_worker(work)
 
+    def _img_renew_key(self):
+        """upload_images' renew_key - runs on the upload worker thread.
+
+        The uploads are paused while this runs. Asks the main thread for
+        another key, tries it (client.try_api_key puts the old one back if it
+        is refused), and asks again until one works, the user stops, or the
+        run is cancelled. The key lives only in memory, like the first one.
+        """
+        message = ("The API key has reached its daily call limit, so the "
+                   "upload is paused. Enter another API key for this "
+                   "instance to carry on - images already sent are attached "
+                   "as soon as it is in. Or stop: the images not yet "
+                   "uploaded stay in the folder for the next run.")
+        while not self.img_cancel_event.is_set():
+            reply = queue.Queue()
+            self.img_queue.put(("ask-key", (message, reply)))
+            key = None
+            while key is None:
+                if self.img_cancel_event.is_set():
+                    return False
+                try:
+                    key = reply.get(timeout=0.2)
+                except queue.Empty:
+                    pass
+            if not key:
+                return False                    # the user chose to stop
+            ok, result = self.img_client.try_api_key(key)
+            if ok:
+                self.img_queue.put(("key-ok", key))
+                return True
+            message = (f"That key did not work: {result} Try another "
+                       f"key, or stop.")
+        return False
+
+    def _img_ask_for_key(self, message, reply):
+        """Main thread: a small dialog for another API key. Answers `reply`
+        exactly once - the key, or "" to stop."""
+        self.img_log.alert("The API key has reached its daily call limit - "
+                           "upload paused, waiting for another key.")
+        self.img_set_status("Paused: the API key has reached its daily call "
+                            "limit.")
+        dialog = ctk.CTkToplevel(self, fg_color=CARD)
+        dialog.title("API call limit reached")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        answered = []
+
+        def answer(value):
+            if answered:
+                return
+            answered.append(value)
+            reply.put(value)
+            self._img_key_dialog = None
+            try:
+                dialog.grab_release()
+                dialog.destroy()
+            except Exception:
+                pass
+
+        def go():
+            key = entry.get().strip()
+            if key:                 # an empty box is not an answer
+                answer(key)
+            else:
+                entry.focus_set()
+
+        ctk.CTkLabel(dialog, text=message, text_color=TEXT, justify="left",
+                     anchor="w", wraplength=420).grid(
+            row=0, column=0, columnspan=2, padx=18, pady=(16, 10), sticky="w")
+        entry = self._entry(dialog, show="*")
+        entry.grid(row=1, column=0, columnspan=2, padx=18, pady=(0, 12),
+                   sticky="ew")
+        stop_btn = self._button(dialog, "Stop uploading",
+                                lambda: answer(""), fg_color=FIELD)
+        stop_btn.grid(row=2, column=0, padx=(18, 6), pady=(0, 16),
+                      sticky="ew")
+        go_btn = self._button(dialog, "Continue with this key", go)
+        go_btn.grid(row=2, column=1, padx=(6, 18), pady=(0, 16), sticky="ew")
+        dialog.grid_columnconfigure((0, 1), weight=1)
+        entry.bind("<Return>", lambda _e: go())
+        dialog.protocol("WM_DELETE_WINDOW", lambda: answer(""))
+        dialog.answer, dialog.go, dialog.entry = answer, go, entry
+        self._img_key_dialog = dialog
+        dialog.after(50, lambda: (dialog.winfo_exists() and
+                                  (dialog.grab_set(), entry.focus_set())))
+
     def on_img_cancel(self):
         self.img_cancel_event.set()
+        if self._img_key_dialog is not None:
+            self._img_key_dialog.answer("")
         self.img_set_status("Cancelling...")
         self.img_log_line("Cancel requested - finishing the images already on "
                           "their way, then stopping.")

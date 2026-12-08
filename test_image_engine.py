@@ -858,6 +858,139 @@ finally:
     shutil.rmtree(fs, ignore_errors=True)
 
 
+# --- The API key's daily call limit: ask for another key, carry on ---------
+import time as _time
+from skynamo_geo.client import QUOTA_EXHAUSTED
+LIMIT_NOT_ATTACHED = image_engine.LIMIT_NOT_ATTACHED_NOTE
+
+
+class Quota(Concurrency):
+    """A key allows `allowance[key]` calls; then every call answers
+    QUOTA_EXHAUSTED, as API Gateway does, until set_api_key swaps it."""
+
+    def __init__(self, allowance, **kw):
+        super().__init__(hold=0.02, **kw)
+        self.allowance = dict(allowance)
+        self.key = next(iter(self.allowance))
+        self.used = {k: 0 for k in self.allowance}
+        self.refused = 0
+        self.key_lock = threading.Lock()
+
+    def set_api_key(self, key):
+        with self.key_lock:
+            self.key = key
+
+    def _spend(self):
+        with self.key_lock:
+            if self.used[self.key] >= self.allowance[self.key]:
+                self.refused += 1
+                return False
+            self.used[self.key] += 1
+            return True
+
+    def upload_file(self, *a, **kw):
+        if not self._spend():
+            return None, QUOTA_EXHAUSTED
+        return super().upload_file(*a, **kw)
+
+    def attach_files(self, *a, **kw):
+        if not self._spend():
+            return False, QUOTA_EXHAUSTED
+        return super().attach_files(*a, **kw)
+
+
+def asker(client, keys):
+    """A renew_key that hands out `keys` in turn, then refuses."""
+    asked = []
+
+    def renew():
+        asked.append(threading.current_thread())
+        if not keys:
+            return False
+        client.set_api_key(keys.pop(0))
+        return True
+    return renew, asked
+
+
+fq = many_folder()
+try:
+    # A new key: asked once (four workers hit the limit together), on the
+    # caller's thread, and every image ends up uploaded and attached.
+    qc = Quota({"k0": 5, "k1": 1000}, require_product_id=True,
+               require_transaction=True)
+    renew, asked = asker(qc, ["k1"])
+    plans_q = image_engine.scan_images(MANY, fq)
+    image_engine.upload_images(qc, plans_q, renew_key=renew)
+    assert asked == [threading.current_thread()], asked
+    assert all(p.status == STATUS_IMG_UPLOADED for p in plans_q), \
+        [(p.filename, p.status, p.notes) for p in plans_q]
+    assert not any(p.held_by_limit for p in plans_q)
+    assert len(qc.attached) == len(MANY) and qc.refused >= 1
+    assert image_engine.limit_summary(plans_q) == ""
+    # the request that hit the limit was sent again, not lost or doubled
+    names = sorted(n for n, _c in qc.uploaded)
+    assert names == sorted(p.filename for p in plans_q), names
+
+    # The new key runs out too: asked again, and still nothing fails.
+    qc2 = Quota({"k0": 5, "k1": 6, "k2": 1000})
+    renew2, asked2 = asker(qc2, ["k1", "k2"])
+    plans_q2 = image_engine.scan_images(MANY, fq)
+    image_engine.upload_images(qc2, plans_q2, renew_key=renew2)
+    assert len(asked2) == 2, asked2
+    assert all(p.status == STATUS_IMG_UPLOADED for p in plans_q2)
+
+    # No new key: nothing is marked failed. Done images are filed; the rest
+    # stay pending, flagged, and in the folder for the next run - including
+    # images that uploaded but could not be attached (they would expire).
+    for give in ("refuse", "none"):
+        qc3 = Quota({"k0": 7})
+        renew3, asked3 = asker(qc3, [])
+        plans_q3 = image_engine.scan_images(MANY, fq)
+        started = _time.monotonic()
+        # one product at a time, so 7 calls = two whole products (2 uploads
+        # + 1 patch each) and one upload whose patch never goes through
+        image_engine.upload_images(
+            qc3, plans_q3, move_processed=True, workers=1,
+            renew_key=renew3 if give == "refuse" else None)
+        assert _time.monotonic() - started < 10, "stuck at the limit"
+        assert len(asked3) == (1 if give == "refuse" else 0)
+        done = [p for p in plans_q3 if p.status == STATUS_IMG_UPLOADED]
+        held = [p for p in plans_q3 if p.held_by_limit]
+        assert len(done) == 4 and len(held) == 12, (give, len(done),
+                                                    len(held))
+        assert sum(LIMIT_NOT_ATTACHED in p.notes for p in held) == 1
+        assert not any(p.status == STATUS_IMG_UPLOAD_FAILED for p in plans_q3)
+        assert all(p.status == STATUS_IMG_PENDING and not p.file_guid
+                   and "daily call limit" in p.notes for p in held)
+        assert len(done) + len(held) == 16
+        assert "16" not in image_engine.limit_summary(plans_q3)
+        assert str(len(held)) in image_engine.limit_summary(plans_q3)
+        # filed: the done ones moved; the held ones are still where they were
+        assert all(p.moved_to for p in done)
+        for p in held:
+            assert os.path.exists(p.path) and not p.moved_to, p.filename
+        assert not os.path.isdir(os.path.join(fq, IMAGE_FOLDER_FAILED))
+        # put the moved files back for the next round
+        ok_dir = os.path.join(fq, IMAGE_FOLDER_SUCCESS)
+        for name in os.listdir(ok_dir):
+            shutil.move(os.path.join(ok_dir, name), os.path.join(fq, name))
+        os.rmdir(ok_dir)
+
+    # Cancel while the new key is being asked for: stops, nothing hangs.
+    stop_q = threading.Event()
+    qc4 = Quota({"k0": 3})
+
+    def renew_cancelled():
+        stop_q.set()               # the user pressed Cancel instead
+        return False
+    plans_q4 = image_engine.scan_images(MANY, fq)
+    image_engine.upload_images(qc4, plans_q4, should_cancel=stop_q.is_set,
+                               renew_key=renew_cancelled)
+    assert not any(p.status == STATUS_IMG_UPLOAD_FAILED for p in plans_q4)
+finally:
+    shutil.rmtree(fq, ignore_errors=True)
+
+
 # --- list_attached_images: resolves names, no writes, flags fetch failures ---
 prod = {"id": 9, "code": "ATT", "name": "Attached",
         "files": ["g1", "g2", "gX"]}

@@ -28,7 +28,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from . import reports
-from .client import CANCELLED, content_hash_b64
+from .client import CANCELLED, QUOTA_EXHAUSTED, content_hash_b64
 from .image_shrink import format_size, shrink_image
 from .reports import summarize  # re-exported: callers use image_engine.summarize
 from .reports import (  # shared; see reports.py
@@ -96,6 +96,10 @@ class ImagePlan:
         self.filing_error = ""      # why the move failed, if it did
         self.original_bytes = 0     # size on disk, once read for upload
         self.uploaded_bytes = 0     # size sent - smaller if it was shrunk
+        # Left pending because the API key's daily call limit ran out and no
+        # other key was given. Not a failure: it stays in the folder for the
+        # next run.
+        self.held_by_limit = False
         # Why this image failed, with no per-image specifics in it, so a bulk
         # failure groups into one line. The specifics stay in `notes`.
         self.error = ""
@@ -202,10 +206,76 @@ def _flag_duplicate_sequences(plans):
                     plan.notes += "; duplicate image order for this product"
 
 
+LIMIT_NOT_SENT_NOTE = ("not uploaded: the API key reached its daily call "
+                       "limit - it stays in the folder for the next run")
+LIMIT_NOT_ATTACHED_NOTE = ("uploaded, but the API key reached its daily call "
+                           "limit before it could be attached - it will be "
+                           "sent again next run")
+
+
+class _KeyGate:
+    """Holds every upload worker while the front-end gets another API key.
+
+    The daily call quota belongs to the key, so when it runs out every worker
+    hits it at about the same moment. The first to report it asks (once) for
+    a new key; the rest wait here too, and all retry the request that hit the
+    limit once a key is in. `key` counts the keys used: a worker whose request
+    went out under a key already replaced just retries, rather than asking a
+    second time.
+    """
+
+    def __init__(self, halted):
+        self._cond = threading.Condition()
+        self._halted = halted
+        self.key = 0
+        self.asking = False
+        self.gave_up = False
+        self.requests = queue.Queue()       # watched by the calling thread
+
+    def ticket(self):
+        with self._cond:
+            return self.key
+
+    def hold(self):
+        """Wait out a key request in progress. False once it was refused."""
+        with self._cond:
+            while self.asking and not self.gave_up and not self._halted():
+                self._cond.wait(0.1)
+            return not self.gave_up
+
+    def spent(self, ticket):
+        """A request sent under key `ticket` hit the limit. True: retry it."""
+        with self._cond:
+            if self.gave_up:
+                return False
+            if self.key != ticket:
+                return True                 # already replaced meanwhile
+            if not self.asking:
+                self.asking = True
+                self.requests.put(ticket)
+            while self.key == ticket and not self.gave_up:
+                if self._halted():
+                    return False
+                self._cond.wait(0.1)
+            return not self.gave_up
+
+    def renewed(self):
+        with self._cond:
+            self.key += 1
+            self.asking = False
+            self._cond.notify_all()
+
+    def give_up(self):
+        with self._cond:
+            self.gave_up = True
+            self.asking = False
+            self._cond.notify_all()
+
+
 def upload_images(client, plans, replace_existing=False, move_processed=False,
                   on_progress=_noop, should_cancel=_never_cancel,
                   workers=IMAGE_UPLOAD_WORKERS,
-                  shrink_over=IMAGE_SHRINK_OVER_BYTES):
+                  shrink_over=IMAGE_SHRINK_OVER_BYTES, renew_key=None):
     """Upload approved images and attach them to their products.
 
     Images are grouped by product and uploaded in sequence order. By default a
@@ -234,6 +304,16 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
     file_processed_images. A cancelled run files nothing: cancel means stop
     touching things, and the half-finished folder a partial filing would leave
     is harder to reason about than one nobody moved.
+
+    When the API key's daily call limit runs out (client.QUOTA_EXHAUSTED),
+    every worker pauses and `renew_key()` is called - on the calling thread,
+    once - so the front-end can ask for another key and put it into the
+    client (client.set_api_key). It returns True to carry on, and the
+    requests that hit the limit are sent again; it is asked again if the new
+    key runs out too. False, or no renew_key, stops the run: the images not
+    yet done stay pending with `held_by_limit` set - not failed, so they stay
+    in the folder for the next run - and the images already done are filed as
+    usual.
     """
     to_upload = [p for p in plans if p.include and p.writable]
 
@@ -252,6 +332,22 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
         if not stop.is_set() and should_cancel():
             stop.set()
         return stop.is_set()
+
+    keys = _KeyGate(cancelled)
+
+    def answer_key_request():
+        """Ask the front-end for a new key if a worker hit the limit."""
+        if keys.requests.empty():
+            return
+        while not keys.requests.empty():
+            keys.requests.get_nowait()
+        renewed = False
+        if renew_key is not None and not cancelled():
+            renewed = bool(renew_key())
+        if renewed and not cancelled():
+            keys.renewed()
+        else:
+            keys.give_up()
 
     # Workers post their per-image events here; this thread numbers them and
     # hands them to on_progress, so a front-end never hears from a worker.
@@ -275,21 +371,31 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
         running = set()
         try:
             while pending or running:
-                while pending and len(running) < workers and not cancelled():
+                while (pending and len(running) < workers
+                       and not cancelled() and not keys.gave_up):
                     running.add(pool.submit(
                         _upload_product, client, pending.popleft(),
-                        replace_existing, shrink_over, cancelled, events.put))
+                        replace_existing, shrink_over, cancelled, events.put,
+                        keys))
                 if not running:
-                    break                       # cancelled, nothing in flight
+                    break               # cancelled or out of calls; all idle
                 finished, running = wait(running, timeout=0.1,
                                          return_when=FIRST_COMPLETED)
                 deliver()
+                answer_key_request()
                 for future in finished:
                     future.result()             # re-raise a worker's crash
         except BaseException:
             stop.set()                          # let the others wind down
+            keys.give_up()
             raise
     deliver()
+
+    if keys.gave_up:
+        for plan in to_upload:
+            if plan.status == STATUS_IMG_PENDING and not plan.held_by_limit:
+                plan.held_by_limit = True
+                plan.notes = _append_note(plan.notes, LIMIT_NOT_SENT_NOTE)
 
     if move_processed and not cancelled():
         file_processed_images(plans, on_progress=on_progress)
@@ -298,24 +404,29 @@ def upload_images(client, plans, replace_existing=False, move_processed=False,
 
 
 def _upload_product(client, group, replace_existing, shrink_over, cancelled,
-                    emit):
+                    emit, keys=None):
     """Upload one product's images in order, then attach them. Worker thread.
 
     Touches only this group's plans, so workers never share a plan.
     """
+    if keys is None:                    # nobody to ask: stop at the limit
+        keys = _KeyGate(cancelled)
+        keys.give_up()
     product = group[0].product
     existing = _dedupe(list(product.get("files") or []))
     uploaded = []  # plans whose image uploaded this round
     # Uploads and the patch that links them must share this.
     transaction_id = new_transaction_id()
     for plan in group:
-        if cancelled():
+        if cancelled() or not keys.hold():
             break
         guid, error = _upload_one(client, plan, transaction_id,
                                   shrink_over=shrink_over,
-                                  should_cancel=cancelled)
+                                  should_cancel=cancelled, keys=keys)
         if error == CANCELLED:
             break               # cancelled while waiting out a 429: not sent
+        if error == QUOTA_EXHAUSTED:
+            break               # no new key: left pending, flagged by caller
         if guid:
             plan.file_guid = guid
             uploaded.append(plan)
@@ -335,9 +446,21 @@ def _upload_product(client, group, replace_existing, shrink_over, cancelled,
     else:
         desired = _dedupe(existing + new_guids)
         dropped = []
-    ok, error = client.attach_files(product_code(product), desired,
-                                    product_id=product.get("id"),
-                                    transaction_id=transaction_id)
+    while True:
+        ticket = keys.ticket()
+        ok, error = client.attach_files(product_code(product), desired,
+                                        product_id=product.get("id"),
+                                        transaction_id=transaction_id)
+        if ok or error != QUOTA_EXHAUSTED or not keys.spent(ticket):
+            break
+    if not ok and error == QUOTA_EXHAUSTED:
+        # Not this image's fault, and the files expire unattached in about
+        # 15 minutes - so pending again, to be sent next run.
+        for plan in uploaded:
+            plan.file_guid = ""
+            plan.held_by_limit = True
+            plan.notes = _append_note(plan.notes, LIMIT_NOT_ATTACHED_NOTE)
+        return
     # Probed once per product, not once per image.
     attach_cause = None
     for plan in uploaded:
@@ -358,12 +481,15 @@ def _upload_product(client, group, replace_existing, shrink_over, cancelled,
 
 
 def _upload_one(client, plan, transaction_id=None,
-                shrink_over=IMAGE_SHRINK_OVER_BYTES, should_cancel=None):
+                shrink_over=IMAGE_SHRINK_OVER_BYTES, should_cancel=None,
+                keys=None):
     """Read, shrink if large, base64-encode and POST one image.
 
     Returns (guid, error). transaction_id ties the upload to the patch that
     will attach it; without it the returned guid never resolves. The hash is
-    of the bytes actually sent, so a shrunk photo hashes as itself.
+    of the bytes actually sent, so a shrunk photo hashes as itself. If the
+    key runs out of calls, `keys` waits for a new one and the POST is sent
+    again (the file is read and shrunk only once).
     """
     try:
         with open(plan.path, "rb") as f:
@@ -374,11 +500,28 @@ def _upload_one(client, plan, transaction_id=None,
     plan.original_bytes, plan.uploaded_bytes = len(raw), len(data)
     if note:
         plan.notes = _append_note(plan.notes, note)
-    return client.upload_file(plan.filename,
-                              base64.b64encode(data).decode("ascii"),
-                              content_hash=content_hash_b64(data),
-                              transaction_id=transaction_id,
-                              should_cancel=should_cancel)
+    content, digest = base64.b64encode(data).decode("ascii"), \
+        content_hash_b64(data)
+    while True:
+        ticket = keys.ticket() if keys is not None else None
+        guid, error = client.upload_file(plan.filename, content,
+                                         content_hash=digest,
+                                         transaction_id=transaction_id,
+                                         should_cancel=should_cancel)
+        if (error == QUOTA_EXHAUSTED and keys is not None
+                and keys.spent(ticket)):
+            continue
+        return guid, error
+
+
+def limit_summary(plans):
+    """One line on images held back by the daily call limit, or "" if none."""
+    held = sum(1 for p in plans if p.held_by_limit)
+    if not held:
+        return ""
+    return (f"{held} image(s) not uploaded: the API key reached its daily "
+            f"call limit. They are still in the folder - upload again with "
+            f"another API key, or tomorrow.")
 
 
 def shrink_summary(plans):

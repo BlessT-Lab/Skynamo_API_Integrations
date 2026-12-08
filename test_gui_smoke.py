@@ -394,6 +394,74 @@ try:
     ScalingTracker.get_window_dpi_scaling = real_get_dpi
     assert not gui._rescaling.is_set() and mis_sized() == []
 
+    # ---- Part 8: out of API calls -> ask for another key, mid-upload -----
+    import queue as _queue
+
+    class KeyClient:
+        def __init__(self):
+            self.tried = []
+
+        def try_api_key(self, key):
+            self.tried.append(key)
+            return key == "good-key", "Authentication failed."
+
+    app.img_client = KeyClient()
+    app.img_cancel_event.clear()
+    result = {}
+    worker = gui.threading.Thread(
+        target=lambda: result.setdefault("renewed", app._img_renew_key()))
+    worker.start()
+    answers = ["typo-key", "good-key"]
+
+    def reply_empty(reply):
+        return reply.empty()
+    asked = 0
+    deadline = gui.time.monotonic() + 10
+    while worker.is_alive() and gui.time.monotonic() < deadline:
+        try:
+            kind, payload = app.img_queue.get(timeout=0.05)
+        except _queue.Empty:
+            app.update()
+            continue
+        if kind == "ask-key":
+            asked += 1
+            app._img_ask_for_key(*payload)
+            app.update()
+            dialog = app._img_key_dialog
+            assert dialog is not None and dialog.winfo_exists()
+            if asked == 1:
+                assert "daily call limit" in payload[0]
+                dialog.go()                     # an empty box: still open
+                app.update()
+                assert app._img_key_dialog is dialog and dialog.winfo_exists()
+                assert reply_empty(payload[1])
+            else:
+                assert "did not work" in payload[0], payload[0]
+            dialog.entry.insert(0, answers.pop(0))
+            dialog.go()
+            app.update()
+            assert app._img_key_dialog is None
+        elif kind == "key-ok":
+            app.img_queue.put((kind, payload))
+            break
+    worker.join(2)
+    assert result.get("renewed") is True, result
+    assert app.img_client.tried == ["typo-key", "good-key"]
+    # the accepted key goes into the field Connect reads (memory only)
+    app.img_queue.put(("done", lambda: None))
+    app._img_poll_queue()
+    assert app.img_skynamo_entry.get() == "good-key"
+    assert "good-key" not in json.dumps(disk["cfg"]), "a key reached disk"
+
+    # Cancel while the dialog is open answers "stop" and closes it.
+    reply = _queue.Queue()
+    app._img_ask_for_key("limit", reply)
+    app.update()
+    app.on_img_cancel()
+    assert reply.get_nowait() == "" and app._img_key_dialog is None
+    app.img_cancel_event.clear()
+    app.img_client = None
+
     app.destroy()
 finally:
     gui.default_store_path = real_default_store_path

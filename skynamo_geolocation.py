@@ -478,19 +478,40 @@ def run_image_import(client):
     print(f"\nUploading, {IMAGE_UPLOAD_WORKERS} products at a time. Photos "
           f"over {format_size(IMAGE_SHRINK_OVER_BYTES)} are shrunk first; "
           f"the files in the folder are not changed.\n")
+    def renew_key():
+        # Called by the engine, uploads paused, when the key's calls run out.
+        print("\n  The API key has reached its daily call limit, so uploads "
+              "are paused.\n  Enter another API key for this instance to "
+              "carry on (images already\n  sent are attached as soon as it "
+              "is in), or leave it blank to stop.")
+        while True:
+            key = ask_text("Another Skynamo API key (blank to stop):",
+                           password=True)
+            if not key:
+                return False
+            ok, message = client.try_api_key(key)
+            if ok:
+                print("  New key accepted - carrying on.\n")
+                return True
+            print(f"  That key did not work: {message}")
+
     report_rows = image_engine.upload_images(
         client, plans, replace_existing=replace_existing,
-        move_processed=move_processed, on_progress=on_upload)
+        move_processed=move_processed, on_progress=on_upload,
+        renew_key=renew_key)
 
     # --- Report ---
     counts = image_engine.summarize(plans)
     shrunk = image_engine.shrink_summary(plans)
     if shrunk:
         print(f"\n  {shrunk}")
+    held = image_engine.limit_summary(plans)
+    if held:
+        print(f"\n  {held}")
     print_counts("UPLOAD SUMMARY", counts, [
         ("Uploaded", STATUS_IMG_UPLOADED),
         ("Upload failed", STATUS_IMG_UPLOAD_FAILED),
-        ("Not uploaded (deselected)", STATUS_IMG_PENDING),
+        ("Not uploaded (deselected, or held by the call limit)", STATUS_IMG_PENDING),
         ("No matching product", STATUS_IMG_NO_MATCH),
         ("Ambiguous match", STATUS_IMG_AMBIGUOUS),
         ("Unsupported format", STATUS_IMG_BAD_FORMAT),

@@ -40,6 +40,32 @@ def create_date_filter(since):
 # The error a request returns when a cancel interrupted its backoff wait.
 CANCELLED = "Cancelled"
 
+# The API key's daily allowance is used up (Skynamo sells 5,000 or 25,000
+# calls a day). Like CANCELLED, a sentinel error a caller can compare against:
+# an upload stopped by it is not a failure of that image, and the run can
+# carry on under another key (image_engine.upload_images(renew_key=...)).
+QUOTA_EXHAUSTED = ("The API key has reached its daily call limit "
+                   "(Limit Exceeded)")
+
+
+def is_quota_exhausted(resp):
+    """True when a response says the key's call quota is used up.
+
+    The Public API runs on AWS API Gateway with the key in a header, and
+    API Gateway answers a spent usage-plan quota with 429 and
+    {"message": "Limit Exceeded"} - while a plain throttle is 429 "Too Many
+    Requests", which is worth waiting out. Retrying a spent quota is not: it
+    stays spent until the day rolls over. 403 is accepted too in case a
+    gateway in front reports it that way. Unverified against a live instance.
+    """
+    if resp is None or resp.status_code not in (429, 403):
+        return False
+    try:
+        text = resp.text or ""
+    except Exception:
+        return False
+    return "limit exceeded" in text.lower()
+
 
 def _wait(seconds, sleep, should_cancel):
     """Sleep `seconds` in slices. False if should_cancel fired meanwhile."""
@@ -79,6 +105,31 @@ class SkynamoClient:
             "X-API-KEY": api_key,
         })
 
+    def set_api_key(self, api_key):
+        """Use another API key from the next request on (never stored).
+
+        For carrying on after QUOTA_EXHAUSTED. A request already in flight
+        keeps the headers it was sent with.
+        """
+        self.session.headers["X-API-KEY"] = api_key
+
+    def try_api_key(self, api_key):
+        """Switch to `api_key` if it works. Returns (ok, message).
+
+        One test call under the new key; if it is refused (wrong key, another
+        instance's key, or one already out of calls) the previous key is put
+        back, so a typo never leaves the client unusable.
+        """
+        api_key = (api_key or "").strip()
+        if not api_key:
+            return False, "No API key entered."
+        previous = self.session.headers.get("X-API-KEY")
+        self.set_api_key(api_key)
+        ok, message = self.test_connection()
+        if not ok:
+            self.set_api_key(previous)
+        return ok, message
+
     def test_connection(self):
         """Make a minimal call to validate credentials. Returns (ok, message)."""
         try:
@@ -89,6 +140,9 @@ class SkynamoClient:
             )
         except requests.RequestException as exc:
             return False, f"Connection error: {exc}"
+        if is_quota_exhausted(resp):
+            return False, (f"{QUOTA_EXHAUSTED} - use another API key, or try "
+                           f"again tomorrow.")
         if resp.status_code in (401, 403):
             return False, "Authentication failed - check your API key and instance name."
         if not resp.ok:
@@ -149,6 +203,9 @@ class SkynamoClient:
         and is sliced so should_cancel is honoured while waiting - a
         Retry-After of an hour must not hold the run, or the Cancel button,
         hostage. A cancelled wait returns error == CANCELLED.
+
+        A spent daily quota is never retried - it stays spent until tomorrow -
+        and returns error == QUOTA_EXHAUSTED.
         """
         request = getattr(self.session, method)
         attempt = 0
@@ -158,6 +215,8 @@ class SkynamoClient:
                                **kwargs)
             except requests.RequestException as exc:
                 return None, f"Connection error: {exc}", None
+            if is_quota_exhausted(resp):
+                return None, QUOTA_EXHAUSTED, resp.status_code
             if resp.status_code in retry_on and attempt < PUBLIC_API_MAX_RETRIES:
                 attempt += 1
                 try:

@@ -743,6 +743,18 @@ the whole store is empty, the tab tells you to run an extract first.
 
 ## 14. Change log
 
+- **v2.17.0** (2026-12-08) — **Running out of API calls no longer fails an
+  image import.** A Skynamo API key allows a set number of calls a day (5,000 on
+  Standard, 25,000 on Pro). When the key runs out part-way through an upload,
+  the upload now pauses and asks for another API key for the same instance;
+  once it is accepted the upload carries on from where it stopped, and images
+  already sent are attached. A key that does not work is refused and you are
+  asked again — the old one stays in use meanwhile. If you stop instead, no
+  image is marked as failed: everything not finished stays in the folder (not
+  moved to `Failed/`) and the log says how many, ready to upload again with
+  another key or the next day. Connecting with a key that has run out now says
+  so, rather than "check your API key". The extra key is never saved, like the
+  first. The command line asks the same question.
 - **v2.16.1** (2026-12-08) — **Smoother window.** Clicking a section in the left
   menu now opens it straight away (about 0.05 s, was up to 0.6 s, long enough
   that a click looked ignored): the menu no longer changes width when a

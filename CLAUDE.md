@@ -360,6 +360,23 @@ never gets a stray database.
   upload retries only 429: after a 503 we cannot know whether the file was stored, and a second
   copy under the same transaction might be linked too. `attach_files` takes no cancel — the
   files are already up, and an unsent patch lets them expire.
+- **An API key has a daily call allowance, and running out is not a failure.** Skynamo sells the
+  Public API as 5,000 calls/day (Standard) or 25,000 (Pro), plus 100 req/s with bursts to 1,000.
+  The spec shows AWS API Gateway with the key in a header, and API Gateway answers a spent
+  usage-plan quota with `429 {"message":"Limit Exceeded"}` — unlike a throttle (`429 "Too Many
+  Requests"`), retrying it is pointless until tomorrow. `client.is_quota_exhausted` tells them
+  apart (unverified against a live instance, like `content_hash` was); `_send` returns
+  `QUOTA_EXHAUSTED` without retrying. There is **no token** to refresh — the key *is* the
+  credential — so "a new token" means another API key: `upload_images(renew_key=...)` pauses
+  every worker on a `_KeyGate`, calls `renew_key()` **once, on the calling thread** (four workers
+  hit the limit together; a ticket per key stops them asking four times), and on True retries the
+  exact request that hit the limit. `client.try_api_key` swaps the key, spends one test call, and
+  **puts the old key back** if the new one is refused. On False (or no `renew_key`) the run stops
+  and nothing is marked failed: unsent images *and* images uploaded but not yet attached (they
+  would expire in ~15 min anyway) stay `PENDING` with `held_by_limit`, so filing leaves them in
+  the folder for the next run, and `limit_summary` is the one line the front-ends show. The GUI's
+  dialog runs on the main thread and answers a `queue.Queue` the worker waits on; Cancel closes it.
+  The new key, like the first, lives in memory only.
 - **`POST /files` requires `content_hash`, and the spec does not say so.**
   `FilePost` lists no required fields, so we sent only `filename` + `content` and a live
   instance rejected **every** upload with

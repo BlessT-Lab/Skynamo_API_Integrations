@@ -225,6 +225,63 @@ try:
     reports = [f for f in os.listdir(work) if f.startswith("product_images_report")]
     assert reports, os.listdir(work)
 
+    # --- import: the key's daily call limit runs out mid-run ---
+    from skynamo_geo.client import QUOTA_EXHAUSTED
+
+    class Limited(FakeClient):
+        """The first key allows `calls`; 'good-key' is unlimited."""
+        def __init__(self, products, calls):
+            super().__init__(products)
+            self.key, self.calls, self.tried = "first-key", calls, []
+
+        def try_api_key(self, key):
+            self.tried.append(key)
+            if key != "good-key":
+                return False, "Authentication failed"
+            self.key = key
+            return True, "Connected."
+
+        def _spent(self):
+            if self.key == "good-key":
+                return False
+            self.calls -= 1
+            return self.calls < 0
+
+        def upload_file(self, *a, **kw):
+            if self._spent():
+                return None, QUOTA_EXHAUSTED
+            return super().upload_file(*a, **kw)
+
+        def attach_files(self, *a, **kw):
+            if self._spent():
+                return False, QUOTA_EXHAUSTED
+            return super().attach_files(*a, **kw)
+
+    # A wrong key is refused and asked again; the right one carries on.
+    folder = make_folder(); folders.append(folder)
+    client = Limited(make_products(), calls=1)
+    out, exc = run(cli.run_image_import, client, Script(
+        texts=[folder, "typo-key", "good-key"],
+        confirms=[True, False, False, True]))
+    assert exc is None, exc
+    assert client.tried == ["typo-key", "good-key"]
+    assert "daily call limit" in out and "did not work" in out
+    assert "carrying on" in out
+    assert sorted(c for c, _f in client.attached) == ["ABC", "XYZ"], out
+    assert "upload again with another API key" not in out
+
+    # Blank stops: nothing is failed, and the summary says what was held.
+    folder = make_folder(); folders.append(folder)
+    client = Limited(make_products(), calls=1)
+    out, exc = run(cli.run_image_import, client, Script(
+        texts=[folder, ""], confirms=[True, False, False, True]))
+    assert exc is None, exc
+    assert "2 image(s) not uploaded" in out, out
+    import re as _re
+    assert _re.search(r"Upload failed\s+0\n", out), out
+    assert "Not uploaded (deselected, or held by the call limit)" in out
+    assert client.attached == []
+
     # --- import: the attach identifies the product by id ---
     folder = make_folder(); folders.append(folder)
     client = FakeClient(make_products(), require_product_id=True)
