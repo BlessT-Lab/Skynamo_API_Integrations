@@ -743,6 +743,15 @@ the whole store is empty, the tab tells you to run an extract first.
 
 ## 14. Change log
 
+- **v2.16.1** (2026-12-08) — **Smoother window.** Clicking a section in the left
+  menu now opens it straight away (about 0.05 s, was up to 0.6 s, long enough
+  that a click looked ignored): the menu no longer changes width when a
+  different section is selected, and pages are swapped instead of re-laid out.
+  Moving the window between screens with different scaling (e.g. a 125% laptop
+  and a 100% monitor) redraws each part of the window once instead of three
+  times, is roughly twice as fast, and no longer leaves some panels drawn at the
+  old size afterwards. A text box on a section you have left no longer keeps the
+  keyboard.
 - **v2.16.0** (2026-12-03) — **Faster product-image uploads.** Four products
   now upload at the same time instead of one image after another, and a photo
   over 1.5 MB is shrunk before it is sent (on by default; untick "Shrink photos

@@ -260,6 +260,38 @@ state/queues/workers, distinguished by attribute prefix:
 
 Any new long-running work must follow this pattern — never update a widget from a worker thread.
 
+**Switching a page must re-lay out nothing.** On Windows every Tk widget is a native window, so
+resizing the ~715 of them costs real time, and a switch used to take up to 0.6 s (a click that
+"did nothing"). Three rules keep it at ~30–60 ms, and `test_gui_smoke` Part 6 pins them:
+- Pages stay gridded in one cell and are swapped with `tkraise()` — never `grid_remove`/`grid`,
+  which re-lays out the whole page each time.
+- The rail has a fixed width via **`pack_propagate(False)`** (its children are packed, so
+  `grid_propagate(False)` alone does nothing). Without it the bold selected label widened the rail
+  by 15 px, which narrowed the content area and resized every widget on the page.
+- **There is one `<Configure>` handler on the root, `_on_window_configure`**, and it acts only
+  when `event.widget is self`. A binding on a toplevel fires for *every* child's Configure event
+  (bindtags), i.e. thousands per switch. Label re-wrapping (`_wrap_to_width` registers,
+  `_rewrap_labels` applies, debounced) hangs off it. Never add another root `<Configure>` binding,
+  and **never `unbind("<Configure>")` the root** — tkinter's `unbind` drops every handler for the
+  sequence, CTk's own included.
+- Raised-over pages keep their widgets, so `SidebarNav._keep_focus_visible` moves focus off a page
+  you cannot see (typing would otherwise go into a hidden field).
+
+**Moving between monitors with different scaling (125% laptop ↔ 100% screens).** CTk's
+`ScalingTracker` polls the DPI every 100 ms and rescales every widget, bracketing that with
+`block_update_dimensions_event`/`unblock_update_dimensions_event` (nothing else calls them). The
+resulting layout settles through many `<Configure>` waves, and stock CTk redraws each widget on
+every wave (~2,000 redraws) and forces a whole-window layout from each scrollbar/option-menu draw
+(`CTkCanvas.update_idletasks`). gui.py patches both at module level while `_rescaling` is set:
+a widget's new size is recorded but its redraw deferred to `_redraw_after_rescale`, and
+`App._rescale_check` draws each once after `RESCALE_QUIET_S` without a Configure event (capped at
+`RESCALE_MAX_S`). That is also a **correctness** fix: stock CTk left some pages drawn at the old
+scale after moving back to the laptop. A move still takes ~2–4 s; the rest is Windows resizing
+native windows. `ctk.deactivate_automatic_dpi_awareness()` would make moves instant at the cost of
+slightly soft text on the 125% screen — offered to the user, not adopted. `test_gui_smoke` Part 7
+forces a rescale; it must pin `ScalingTracker.get_window_dpi_scaling`, or the tracker's poll sees
+the real monitor disagree and rescales a second time mid-test.
+
 **The log is a `LogPanel`, collapsed by default.** It delegates `insert()`/`see()` to an inner
 textbox, so the ~25 `X_log_line` callers were untouched, and it adds `expand()`/`alert()`. It stays
 shut until it matters: every tab's `error` branch and the image tab's grouped failure summary open

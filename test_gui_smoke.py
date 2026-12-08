@@ -280,6 +280,120 @@ try:
     finally:
         gui.engine.verify_customers = real_verify
 
+    # ---- Part 6: switching sections re-lays nothing out ------------------
+    # Switching used to take up to ~0.6 s: the rail sized itself to its
+    # widest (bold) label, so selecting a long name narrowed the content area
+    # and every widget on the page was resized and redrawn.
+    app.geometry("1200x820")
+    app.update()
+    events = []
+    recording = {"on": True}
+    # Never unbind this: tkinter's unbind() can drop every <Configure>
+    # handler on the window, CTk's own and the app's rescale detector too.
+    app.bind("<Configure>", lambda e: recording["on"] and events.append(
+        str(e.widget)), add="+")
+    rail = app.tabview._rail
+    rail_width = rail.winfo_width()
+    names = ["Customer Geolocation", "Route Planning", "Product Images",
+             "Manage Images", "Reporting", "Dashboards"]
+    for _round in range(2):
+        for name in names:
+            events.clear()
+            app.tabview.set(name)
+            app.update()
+            assert app.tabview.get() == name
+            assert rail.winfo_width() == rail_width, \
+                f"the rail changed width on {name}"
+            content = [w for w in events if ".!ctkframe2" in w]
+            assert not content, f"{name}: {len(content)} content resizes"
+    recording["on"] = False
+
+    # A field on a page you cannot see never keeps the keyboard focus.
+    app.tabview.set("Product Images")
+    app.update()
+    app.instance_entry.focus_force()       # Customer Geolocation's field
+    app.update()
+    focus = app.focus_get()
+    assert focus is None or \
+        app.tabview._page_of(focus) in (None, "Product Images"), focus
+
+    # Only the window's own size changes re-wrap labels; a child's resize
+    # (thousands per switch or monitor change) is ignored.
+    class Ev:
+        widget = app.tabview
+    app._rewrap_pending = None
+    app._on_window_configure(Ev())
+    assert app._rewrap_pending is None
+    assert app._wrapped_labels, "the long status labels wrap"
+
+    # ---- Part 7: a monitor change redraws each widget once, correctly ----
+    from customtkinter import ScalingTracker
+    draws = {"n": 0}
+    real_draw = gui.ctk.CTkFrame._draw
+
+    def counting_draw(self, *a, **kw):
+        draws["n"] += 1
+        return real_draw(self, *a, **kw)
+
+    real_get_dpi = ScalingTracker.__dict__["get_window_dpi_scaling"]
+
+    def rescale_to(scale):
+        # CTk polls the monitor's real DPI every 100 ms; left alone it sees
+        # the forced scale disagree with this monitor and rescales again.
+        ScalingTracker.get_window_dpi_scaling = classmethod(
+            lambda cls, window: scale)
+        ScalingTracker.window_dpi_scaling_dict[app] = scale
+        app.block_update_dimensions_event()
+        ScalingTracker.update_scaling_callbacks_for_window(app)
+        app.unblock_update_dimensions_event()
+        # CTk's rescale draws each widget once itself; count only what the
+        # settling layout draws after it (that was ~3 per widget).
+        draws["n"] = 0
+        deadline = gui.time.monotonic() + 15
+        while gui._rescaling.is_set() and gui.time.monotonic() < deadline:
+            app.update()
+            gui.time.sleep(0.005)
+
+    def mis_sized():
+        wrong = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                if (isinstance(child, gui.ctk.CTkBaseClass)
+                        and child.winfo_ismapped()
+                        and abs(child._apply_widget_scaling(
+                            child._current_width) - child.winfo_width()) > 2):
+                    wrong.append(str(child))
+                walk(child)
+        walk(app)
+        return wrong
+
+    real_scale = ScalingTracker.window_dpi_scaling_dict[app]
+    other = 1.0 if real_scale != 1.0 else 1.25
+    gui.ctk.CTkFrame._draw = counting_draw
+    try:
+        rescale_to(other)
+    finally:
+        gui.ctk.CTkFrame._draw = real_draw
+    assert not gui._rescaling.is_set(), "the rescale never settled"
+    assert gui._redraw_after_rescale == {}, "widgets left undrawn"
+    assert mis_sized() == [], mis_sized()[:3]
+    # Each frame drew about once - before, ~3 times as the layout settled.
+    n_frames = 0
+
+    def count_frames(widget):
+        global n_frames
+        for child in widget.winfo_children():
+            if isinstance(child, gui.ctk.CTkFrame):
+                n_frames += 1
+            count_frames(child)
+    count_frames(app)
+    assert draws["n"] <= n_frames, (draws["n"], n_frames)
+    # ...and once it is over, everything behaves normally again
+    rescale_to(real_scale)
+    ScalingTracker.get_window_dpi_scaling = real_get_dpi
+    assert not gui._rescaling.is_set() and mis_sized() == []
+
     app.destroy()
 finally:
     gui.default_store_path = real_default_store_path

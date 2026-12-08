@@ -18,6 +18,7 @@ ever touched on the main thread (via each tab's queue-poll loop).
 import os
 import queue
 import threading
+import time
 import webbrowser
 from datetime import date, datetime, timedelta
 from tkinter import ttk, filedialog
@@ -111,6 +112,52 @@ PERIOD_BY_LABEL = {f"{group} - {period}": period
 PERIOD_LABEL_BY_KEY = {v: k for k, v in PERIOD_BY_LABEL.items()}
 
 
+# --- Moving the window to a monitor with a different scale -----------------
+#
+# The laptop screen here is 125% and the external monitors 100%, so moving the
+# window between them makes CustomTkinter rescale every widget. Measured on
+# this app: 5+ seconds, with CTk holding the window at 15% opacity, then the
+# pages visibly redrawing themselves. Two things in CTk made it that slow, and
+# both are switched off for the length of a rescale (App.block_/unblock_
+# update_dimensions_event, which CTk calls around it, and nothing else):
+#
+# 1. Each scrollbar (two in every log box and scroll area) and option menu
+#    ends its redraw with canvas.update_idletasks() - a layout of the WHOLE
+#    window. 28 of them forced 28 complete re-layouts mid-rescale.
+# 2. Every widget redraws on every resize event, and as the new layout settles
+#    each widget is resized about three times: ~2,000 redraws for 715
+#    widgets. While rescaling a widget only records its new size; once the
+#    layout has gone quiet, each one that changed is drawn once.
+_rescaling = threading.Event()
+_redraw_after_rescale = {}          # id(widget) -> widget, sized but not drawn
+RESCALE_QUIET_S = 0.15              # no resize events this long = settled
+RESCALE_MAX_S = 5.0                 # ...or give up waiting and draw anyway
+_canvas_update_idletasks = ctk.CTkCanvas.update_idletasks
+_update_dimensions_event = ctk.CTkBaseClass._update_dimensions_event
+
+
+def _update_idletasks_unless_rescaling(canvas):
+    if not _rescaling.is_set():
+        _canvas_update_idletasks(canvas)
+
+
+def _update_dimensions_drawing_later(widget, event):
+    if not _rescaling.is_set():
+        return _update_dimensions_event(widget, event)
+    # CTk's own test (it redraws only on a real change), minus the draw.
+    width = widget._reverse_widget_scaling(event.width)
+    height = widget._reverse_widget_scaling(event.height)
+    if (round(widget._current_width) != round(width)
+            or round(widget._current_height) != round(height)):
+        widget._current_width = width
+        widget._current_height = height
+        _redraw_after_rescale[id(widget)] = widget
+
+
+ctk.CTkCanvas.update_idletasks = _update_idletasks_unless_rescaling
+ctk.CTkBaseClass._update_dimensions_event = _update_dimensions_drawing_later
+
+
 class SidebarNav(ctk.CTkFrame):
     """A left navigation rail plus a content area.
 
@@ -129,7 +176,13 @@ class SidebarNav(ctk.CTkFrame):
         rail = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=0,
                             width=width)
         rail.grid(row=0, column=0, sticky="nsw")
+        # The rail's items are PACKED, so it is pack propagation that must be
+        # off; grid_propagate alone did nothing. Without this the rail sized
+        # itself to its widest label - and the current item is bold, so
+        # selecting "Customer Geolocation" or "Route Planning" widened the rail
+        # 15px, narrowed the content area, and re-laid out the whole page.
         rail.grid_propagate(False)
+        rail.pack_propagate(False)
         ctk.CTkLabel(rail, text=title, text_color=TEXT, anchor="w",
                      font=ctk.CTkFont(family=FONT_FAMILY, size=17,
                                       weight="bold")).pack(
@@ -150,18 +203,31 @@ class SidebarNav(ctk.CTkFrame):
         self._pages = {}
         self._items = {}
         self._current = None
+        # Made once: a new CTkFont per click registers another scaling callback
+        # every time and is never released.
+        self._item_font = ctk.CTkFont(family=FONT_FAMILY, size=13)
+        self._item_font_current = ctk.CTkFont(family=FONT_FAMILY, size=13,
+                                              weight="bold")
+        # Hidden pages stay mapped underneath (see set()), so Tab could walk
+        # into a field nobody can see. Send focus back to the page on show.
+        self.winfo_toplevel().bind("<FocusIn>", self._keep_focus_visible,
+                                   add="+")
 
     def add(self, name):
-        """Create a page and its nav item; returns the page frame."""
+        """Create a page and its nav item; returns the page frame.
+
+        Every page lives in the same grid cell for the life of the window; the
+        current one is raised above the rest. See set() for why.
+        """
         page = ctk.CTkFrame(self._body, fg_color="transparent")
         page.grid(row=0, column=0, sticky="nsew")
-        page.grid_remove()
+        page.lower()
         self._pages[name] = page
 
         item = ctk.CTkButton(
             self._rail, text=name, anchor="w", height=38, corner_radius=8,
             fg_color="transparent", hover_color=FIELD, text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family=FONT_FAMILY, size=13),
+            font=self._item_font,
             command=lambda n=name: self.set(n))
         item.pack(fill="x", padx=12, pady=2)
         self._items[name] = item
@@ -178,18 +244,43 @@ class SidebarNav(ctk.CTkFrame):
         return self._current
 
     def set(self, name):
+        """Show a page by raising it - no layout, so it is instant.
+
+        Showing pages with grid()/grid_remove() re-laid the whole page out on
+        every switch: the content area's width depended on which page had been
+        showing, so every widget on the new page was resized and redrawn -
+        100-500 ms, during which the rail had already highlighted the new item
+        and the old page was still on screen. Stacked pages are laid out once
+        and stay laid out; raising one changes no sizes, so nothing redraws.
+        """
         if name not in self._pages or name == self._current:
             return
         if self._current is not None:
-            self._pages[self._current].grid_remove()
             self._items[self._current].configure(
                 fg_color="transparent", text_color=TEXT_MUTED,
-                font=ctk.CTkFont(family=FONT_FAMILY, size=13))
-        self._pages[name].grid()
+                font=self._item_font)
+        self._pages[name].tkraise()
         self._items[name].configure(
             fg_color=ACCENT, text_color="#ffffff",
-            font=ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold"))
+            font=self._item_font_current)
         self._current = name
+        focus = self.focus_get()
+        if focus is not None and self._page_of(focus) not in (None, name):
+            self._pages[name].focus_set()
+
+    def _page_of(self, widget):
+        """The name of the page a widget is on, or None if it is on none."""
+        pages = {str(page): n for n, page in self._pages.items()}
+        path = str(widget)
+        for prefix, n in pages.items():
+            if path == prefix or path.startswith(prefix + "."):
+                return n
+        return None
+
+    def _keep_focus_visible(self, event):
+        page = self._page_of(event.widget)
+        if page is not None and page != self._current:
+            self._pages[self._current].focus_set()
 
 
 class LogPanel(ctk.CTkFrame):
@@ -270,6 +361,14 @@ class App(ctk.CTk):
         self.geometry("1080x800")
         self.minsize(940, 680)
 
+        # Labels that wrap to the window's width (see _wrap_to_width).
+        self._wrapped_labels = []
+        self._rewrap_pending = None
+        self.bind("<Configure>", self._on_window_configure, add="+")
+        # Monitor-change rescale bookkeeping (see block_update_dimensions_event)
+        self._rescale_started = self._rescale_last_event = 0.0
+        self._rescale_poll = None
+
         # ----- Geolocation tab state -----
         self.client = None
         self.geocoder = None       # made at Preview, after the customer check
@@ -338,6 +437,48 @@ class App(ctk.CTk):
 
         self._build_ui()
         self._load_saved_settings()
+
+    # -- Moving to a monitor with a different scale -------------------------
+    #
+    # CTk's ScalingTracker calls these two immediately before and after it
+    # rescales the window for a new monitor (and nothing else calls them).
+    # They switch on the two deferrals described at the top of this file, and
+    # end them once the new layout has gone quiet. The rescale itself happens
+    # between the two calls; the layout it causes happens afterwards, at idle,
+    # which is why the end is detected from events rather than from unblock.
+
+    def block_update_dimensions_event(self):
+        super().block_update_dimensions_event()
+        _rescaling.set()
+        now = time.monotonic()
+        self._rescale_started = self._rescale_last_event = now
+
+    def unblock_update_dimensions_event(self):
+        super().unblock_update_dimensions_event()
+        # The new layout is worked out after this returns, at idle; wait for
+        # it to go quiet before drawing (see _rescale_check).
+        self._rescale_last_event = time.monotonic()
+        if self._rescale_poll is None:
+            self._rescale_poll = self.after(50, self._rescale_check)
+
+    def _rescale_check(self):
+        self._rescale_poll = None
+        if not _rescaling.is_set():
+            return
+        now = time.monotonic()
+        if (now - self._rescale_last_event < RESCALE_QUIET_S
+                and now - self._rescale_started < RESCALE_MAX_S):
+            self._rescale_poll = self.after(50, self._rescale_check)
+            return
+        _rescaling.clear()
+        pending = list(_redraw_after_rescale.values())
+        _redraw_after_rescale.clear()
+        for widget in pending:
+            try:
+                if widget.winfo_exists():
+                    widget._draw(no_color_updates=True)
+            except Exception:       # a widget mid-destruction: nothing to draw
+                pass
 
     # -- UI construction --------------------------------------------------
 
@@ -533,23 +674,41 @@ class App(ctk.CTk):
         `chrome` covers the card's padding plus the label's own, so the value
         stays inside the card at every window size.
         """
-        def resize(_event=None):
-            # winfo_width() is physical pixels; a CTk widget's wraplength is in
-            # logical units, which CTk then scales. On this machine's 1.25 DPI
-            # display that is a 25% error, so convert before comparing.
-            try:
-                scaling = ctk.ScalingTracker.get_widget_scaling(self)
-            except Exception:
-                scaling = 1.0
-            logical = self.winfo_width() / (scaling or 1.0)
+        self._wrapped_labels.append((label, chrome))
+        self.after(50, self._rewrap_labels)
+        return label
+
+    def _on_window_configure(self, event):
+        """The one <Configure> handler on the window, for wrapped labels.
+
+        A binding on the window also fires for EVERY widget inside it (the
+        window is in each widget's bindtags), so the old one-binding-per-label
+        ran three handlers for each of the thousands of events a page switch
+        or a monitor change produces. Only the window's own size matters
+        here, and the work is deferred to one pass once the burst is over.
+        """
+        if _rescaling.is_set():
+            self._rescale_last_event = time.monotonic()
+        if event.widget is not self:
+            return
+        if self._rewrap_pending is None:
+            self._rewrap_pending = self.after(50, self._rewrap_labels)
+
+    def _rewrap_labels(self):
+        self._rewrap_pending = None
+        # winfo_width() is physical pixels; a CTk widget's wraplength is in
+        # logical units, which CTk then scales. On this machine's 1.25 DPI
+        # display that is a 25% error, so convert before comparing.
+        try:
+            scaling = ctk.ScalingTracker.get_widget_scaling(self)
+        except Exception:
+            scaling = 1.0
+        logical = self.winfo_width() / (scaling or 1.0)
+        for label, chrome in self._wrapped_labels:
             width = int(max(220, logical - NAV_WIDTH - chrome))
-            # Only on a real change: configure() inside a <Configure> handler
-            # would otherwise re-enter.
+            # Only on a real change: each configure() redraws the label.
             if abs(int(label.cget("wraplength")) - width) > 8:
                 label.configure(wraplength=width)
-        self.bind("<Configure>", resize, add="+")
-        self.after(50, resize)
-        return label
 
     def _card(self, parent):
         return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12,
